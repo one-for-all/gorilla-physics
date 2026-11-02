@@ -292,6 +292,11 @@ impl Hybrid {
                 for (i_joint, (rigid, _joint)) in
                     izip!(articulated.bodies.iter(), articulated.joints.iter()).enumerate()
                 {
+                    // Most of a robot is nowhere near the ground, and one box
+                    // around a body's colliders says so for all of them.
+                    if articulated.clears_halfspace(i_joint, halfspace) {
+                        continue;
+                    }
                     let mut contact_mu_list = vec![];
                     for (collider, iso_collider_to_body, _color, mu, collidable) in
                         rigid.visual.iter()

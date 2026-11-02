@@ -320,7 +320,57 @@ Simulator.prototype.addRigidMesh = function (
   geometry.setAttribute("position", new BufferAttribute(vertices, 3));
   geometry.applyMatrix4(offset);
 
-  geometry.setIndex(new BufferAttribute(faces, 1));
+  // A mesh that named its materials (an OBJ with `usemtl`, whose colours came
+  // out of the .mtl beside it) is drawn as one geometry split into groups, each
+  // with its own material. The geometry stays whole -- this is a drawing
+  // concern, and the mesh is still a single collider.
+  //
+  // One group per *colour*, not one per `usemtl` run. A CAD exporter switches
+  // material every few faces -- `Top.obj` on the mobile manipulator has 1,400
+  // runs of five colours -- and every group is a draw call of its own on every
+  // frame: that robot was 4,800 of them a frame, and is 800 this way. So the
+  // faces are regrouped by colour, in the order the colours first appear and
+  // each run's faces in their own order. The same faces are drawn in the same
+  // colours; only the order the GPU is handed them in changes.
+  let index = faces;
+  const draws: { start: number; count: number; color: number[] }[] = [];
+  if (groups && groups.length > 0 && groupColors) {
+    const byColor = new Map<string, { color: number[]; runs: number[] }>();
+    for (let g = 0; g < groups.length / 2; g++) {
+      const color = [
+        groupColors[3 * g],
+        groupColors[3 * g + 1],
+        groupColors[3 * g + 2],
+      ];
+      const key = color.join(",");
+      const same = byColor.get(key);
+      if (same) {
+        same.runs.push(g);
+      } else {
+        byColor.set(key, { color, runs: [g] });
+      }
+    }
+
+    // The groups count faces; the index buffer and addGroup count indices,
+    // three to a face.
+    let total = 0;
+    for (let g = 0; g < groups.length / 2; g++) {
+      total += groups[2 * g + 1];
+    }
+    index = new Uint32Array(total * 3);
+    let at = 0;
+    for (const { color, runs } of byColor.values()) {
+      const start = at;
+      for (const g of runs) {
+        const [first, count] = [groups[2 * g], groups[2 * g + 1]];
+        index.set(faces.subarray(first * 3, (first + count) * 3), at * 3);
+        at += count;
+      }
+      draws.push({ start, count: at - start, color });
+    }
+  }
+
+  geometry.setIndex(new BufferAttribute(index, 1));
   geometry.computeVertexNormals();
 
   const phong = (r: number, g: number, b: number) => {
@@ -332,24 +382,12 @@ Simulator.prototype.addRigidMesh = function (
     return material;
   };
 
-  // A mesh that named its materials (an OBJ with `usemtl`, whose colours came
-  // out of the .mtl beside it) is drawn as one geometry split into groups, each
-  // with its own material. The geometry stays whole -- this is a drawing
-  // concern, and the mesh is still a single collider.
   let material;
-  if (groups && groups.length > 0 && groupColors) {
-    material = [];
-    for (let g = 0; g < groups.length / 2; g++) {
-      // The groups count faces; addGroup counts indices, three to a face.
-      geometry.addGroup(groups[2 * g] * 3, groups[2 * g + 1] * 3, g);
-      material.push(
-        phong(
-          groupColors[3 * g],
-          groupColors[3 * g + 1],
-          groupColors[3 * g + 2],
-        ),
-      );
-    }
+  if (draws.length > 0) {
+    material = draws.map(({ start, count, color: [r, g, b] }, i) => {
+      geometry.addGroup(start * 3, count * 3, i);
+      return phong(r, g, b);
+    });
   } else {
     material = phong(color[0], color[1], color[2]);
   }

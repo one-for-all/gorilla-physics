@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 
 use itertools::izip;
-use na::{vector, DMatrix, DVector, Matrix6xX, UnitQuaternion, Vector3};
+use na::{vector, DMatrix, DVector, Matrix6xX, Point3, UnitQuaternion, Vector3};
 
 use crate::{
-    hybrid::rigid::Rigid,
+    collision::halfspace::HalfSpace,
+    hybrid::{collision::HALFSPACE_CONTACT_TOLERANCE, rigid::Rigid, visual::Visual},
     inertia::SpatialInertia,
     joint::{
         constraint::{Constraint, RangeConstraint, RelativeRangeConstraint},
@@ -24,6 +25,7 @@ use crate::{
 };
 
 pub mod helper;
+pub mod lump;
 
 /// A hand laid on one body from outside the simulation: a damped spring pulling
 /// a point on that body towards wherever the hand is asking for it, held until
@@ -83,6 +85,59 @@ pub struct Articulated {
     /// shapes, so nothing keyed by joint index has to be rebuilt when a body is
     /// fixed or released. `Hybrid::step` is where it is enforced.
     pub fixed_to_world: Vec<usize>,
+
+    /// Per body, a box around everything it collides with, taken when the
+    /// articulated is built -- see [`Articulated::clears_halfspace`]. `None`
+    /// for a body with nothing to collide with.
+    collision_bounds: Vec<Option<CollisionBound>>,
+}
+
+/// A box in a body's own frame holding every collider the body carries.
+struct CollisionBound {
+    min: Vector3<Float>,
+    max: Vector3<Float>,
+    /// How many visuals the body had when the box was taken. A body whose
+    /// count has moved since is not judged by it, so a collider pushed on after
+    /// the build is still looked at.
+    visuals: usize,
+}
+
+impl CollisionBound {
+    /// The box around `body`'s colliders: each one's own box, carried into the
+    /// body's frame by its isometry, and boxed again. Larger than the colliders
+    /// it holds, never smaller, which is all a test that only ever rules
+    /// contacts *out* needs of it.
+    fn of(body: &Rigid) -> Option<Self> {
+        let mut min = Vector3::repeat(Float::INFINITY);
+        let mut max = Vector3::repeat(Float::NEG_INFINITY);
+        let mut any = false;
+        for (visual, iso, _color, _mu, collidable) in body.visual.iter() {
+            if !collidable {
+                continue;
+            }
+            any = true;
+            let (lo, hi) = match visual {
+                Visual::RigidMesh(mesh) => (mesh.aabb_min, mesh.aabb_max),
+                Visual::Sphere(sphere) => (Vector3::repeat(-sphere.r), Vector3::repeat(sphere.r)),
+                Visual::Cuboid(cuboid) => (-cuboid.half_extents(), cuboid.half_extents()),
+                Visual::Point(_) => (Vector3::zeros(), Vector3::zeros()),
+            };
+            for x in [lo.x, hi.x] {
+                for y in [lo.y, hi.y] {
+                    for z in [lo.z, hi.z] {
+                        let corner = (iso * Point3::new(x, y, z)).coords;
+                        min = min.inf(&corner);
+                        max = max.sup(&corner);
+                    }
+                }
+            }
+        }
+        any.then_some(CollisionBound {
+            min,
+            max,
+            visuals: body.visual.len(),
+        })
+    }
 }
 
 impl Articulated {
@@ -102,6 +157,7 @@ impl Articulated {
             }
         }
 
+        let collision_bounds = bodies.iter().map(CollisionBound::of).collect();
         let mut state = Self {
             bodies: bodies,
             joints: joints,
@@ -114,10 +170,55 @@ impl Articulated {
             range_constraints: vec![],
             applied_spring: None,
             fixed_to_world: vec![],
+            collision_bounds,
         };
 
         state.update_body_states();
         state
+    }
+
+    /// Whether everything body `body` collides with is clear of `halfspace`,
+    /// judged by one test of the box around it all rather than one per
+    /// collider.
+    ///
+    /// A robot exported from CAD hangs hundreds of meshes off its chassis --
+    /// every screw and PCB part, lumped in -- and the halfspace pass used to
+    /// place and test each of them every step only to find what this box says
+    /// at once: that the chassis is riding on its wheels, clear of the ground.
+    ///
+    /// Only ever rules contacts out: `false` means "look closer", never
+    /// "touching". The box is the one taken when the articulated was built,
+    /// which is when a body's visuals are settled, as a mesh's own box is taken
+    /// when the mesh is; a body whose visuals have since grown or shrunk is
+    /// always looked at.
+    pub fn clears_halfspace(&self, body: usize, halfspace: &HalfSpace) -> bool {
+        let Some(Some(bound)) = self.collision_bounds.get(body) else {
+            return false;
+        };
+        let rigid = &self.bodies[body];
+        if rigid.visual.len() != bound.visuals {
+            return false;
+        }
+
+        // The halfspace brought into the body's frame, as
+        // `mesh_halfspace_collide` brings it into a mesh's.
+        let iso = rigid.pose.to_isometry();
+        let normal = iso.inverse_transform_vector(&halfspace.normal);
+        let point = iso
+            .inverse_transform_point(&Point3::from(halfspace.point))
+            .coords;
+        // The corner of the box reaching furthest into the halfspace.
+        let deepest = Vector3::from_fn(|axis, _| {
+            if normal[axis] >= 0. {
+                bound.min[axis]
+            } else {
+                bound.max[axis]
+            }
+        });
+        // Twice the band any collider counts as touching across, so rounding
+        // in the two transforms cannot rule out a contact a collider would
+        // have reported.
+        (deepest - point).dot(&normal) > 2. * HALFSPACE_CONTACT_TOLERANCE
     }
 
     /// Take hold of one body from outside at world point `point`, replacing
@@ -635,16 +736,49 @@ impl Articulated {
 
 #[cfg(test)]
 mod articulated_tests {
-    use na::{vector, Vector3};
+    use na::{vector, UnitQuaternion, Vector3};
 
     use crate::{
         assert_close, assert_vec_close,
+        collision::halfspace::HalfSpace,
         hybrid::{articulated::Articulated, rigid::Rigid},
-        joint::{Joint, JointVelocity},
-        spatial::transform::Transform3D,
+        joint::{Joint, JointPosition, JointVelocity},
+        spatial::{pose::Pose, transform::Transform3D},
         types::Float,
         GRAVITY, PI, WORLD_FRAME,
     };
+
+    /// The box around a body only rules it out of the ground when every part
+    /// of it is clear: resting, tipped onto an edge, or carrying a collider put
+    /// on after the build, it is looked at collider by collider.
+    #[test]
+    fn a_body_is_ruled_out_of_the_ground_only_when_all_of_it_is_clear() {
+        let ground = HalfSpace::new(Vector3::z_axis(), 0.);
+        let w = 0.1;
+        let block = |height: Float| Articulated::new_cube_at("block", 1., w, &vector![0., 0., height]);
+
+        // Resting on its face, it touches; a millimetre up, it is clear
+        assert!(!block(w / 2.).clears_halfspace(0, &ground));
+        assert!(block(w / 2. + 1e-3).clears_halfspace(0, &ground));
+
+        // Turned onto an edge where it stands -- the floating joint's pose is
+        // on top of where `new_cube_at` put it -- its edge is in the ground
+        let mut tipped = block(w / 2. + 1e-3);
+        tipped.set_joint_q(
+            0,
+            JointPosition::Pose(Pose {
+                rotation: UnitQuaternion::from_euler_angles(PI / 4., 0., 0.),
+                translation: Vector3::zeros(),
+            }),
+        );
+        assert!(!tipped.clears_halfspace(0, &ground));
+
+        // A sphere hung below it after the build is not in the box, so the
+        // box is not trusted to speak for it
+        let mut grown = block(w / 2. + 1e-3);
+        grown.bodies[0].add_collision_sphere_at(&vector![0., 0., -w], w / 4.);
+        assert!(!grown.clears_halfspace(0, &ground));
+    }
 
     #[test]
     fn cart() {
