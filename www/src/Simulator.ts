@@ -53,16 +53,28 @@ export class Simulator {
   wallTimeAccumulator: number = 0;
   realtimeRatio: number = 0;
   rtrSmoothingWindow: number = 0.5; // seconds of wall time to average over
-  // Wall time owed to the physics but not yet stepped. The step is fixed at
-  // 1/fps while frames arrive at whatever rate the display runs at, so the two
-  // only stay in step if the leftover is carried between frames.
+  // Wall time owed to the physics but not yet stepped, in seconds. The substep
+  // is fixed while frames arrive at whatever rate the display runs at, so the
+  // two only stay in step if the leftover is carried between frames.
   stepAccumulator: number = 0;
-  // How far behind real time one frame is allowed to catch up. Without a cap, a
-  // frame that arrives late -- a backgrounded tab, a long compile -- owes more
-  // sim time than it can step before the next one is due, and every frame after
-  // it owes more still. Past this the backlog is dropped and realtimeRatio
-  // reports the shortfall.
-  maxCatchUpSteps: number = 1; // setting higher than 1 would cause the simulator interaction to be sluggish
+  // How much backlog one frame may carry into the next, in frames of 1/fps.
+  // Without a cap, a frame that arrives late -- a backgrounded tab, a long
+  // compile -- owes more sim time than it can step before the next one is due,
+  // and every frame after it owes more still. Past this the backlog is dropped
+  // and realtimeRatio reports the shortfall.
+  maxCatchUpSteps: number = 1;
+  // How long one frame may spend stepping the physics, in ms. Found as the run
+  // goes rather than set: it creeps up while frames arrive on time and backs
+  // off when one is late (see `run`), so it settles at as much physics as fits
+  // in a frame beside the drawing, whatever the scene and the display.
+  physicsBudgetMs: number = 8;
+  // The display's refresh interval, in ms: the shortest gap between frames seen
+  // lately. The shortest rather than the mean, because the mean counts the
+  // frames the physics itself made late, and a budget sized off those would
+  // only make the next frames later.
+  refreshMs: number = 1000 / 60;
+  // How long `graphics.render` takes, in ms, smoothed over a few frames.
+  renderMs: number = 0;
   // Whether the physics is stopped. The scene still renders and still orbits --
   // this is not a teardown -- but no sim time passes and nothing steps.
   //
@@ -989,12 +1001,15 @@ export class Simulator {
     timestamp?: number,
     keysPressed?: Record<string, boolean>,
   ) {
+    const renderStart = performance.now();
     this.graphics.render();
+    this.renderMs += 0.1 * (performance.now() - renderStart - this.renderMs);
 
     // The physics step is fixed -- contacts are velocity-level and tolerances
-    // are tuned against it, so it is the frame count that varies with the wall
-    // clock below, never dt itself.
+    // are tuned against it, so it is the number of substeps a frame takes that
+    // varies with the wall clock below, never their length.
     const dt = 1 / this.fps;
+    const subDt = dt / n_substeps;
 
     let control_input = new FloatArray(3);
 
@@ -1065,36 +1080,75 @@ export class Simulator {
       this.wallTimeAccumulator = 0;
     }
 
-    // How much sim time this frame owes. Stepping dt per frame instead would tie
-    // the speed of the simulation to the refresh rate -- a 120 Hz display runs
-    // it at 2x, and realtimeRatio says so.
-    this.stepAccumulator += wallElapsed / slow_motion_factor;
-    const owed = Math.min(
-      Math.floor(this.stepAccumulator / dt),
-      this.maxCatchUpSteps,
-    );
-    // Whole steps only: the leftover stays on the accumulator for the next
-    // frame, which is what keeps the average right on a display whose frame
-    // interval is not a multiple of dt. Anything past the cap is time the
-    // simulation cannot buy back, so drop it rather than let it queue up.
-    this.stepAccumulator = Math.min(
-      this.stepAccumulator - owed * dt,
-      this.maxCatchUpSteps * dt,
-    );
+    // Size this frame's physics budget off how the last frame went. A frame
+    // can only be shown on a vsync, so one that overruns the refresh interval
+    // by a little waits a whole extra interval: stepping a fixed amount per
+    // frame left a scene a tenth too slow at half its frame rate and half of
+    // real time. Stepping only what fits keeps the frames on time, and a scene
+    // that cannot keep up runs short of real time by what it lacks.
+    //
+    // What fits is not worked out from the scene -- nothing here knows what a
+    // step costs, and it changes as contacts come and go or a robot is dropped
+    // in -- but found: the budget creeps up while frames arrive on time and is
+    // cut back by a fifth whenever one is late, which settles it just under
+    // the most that fits, and lets it settle again when the scene changes.
+    // Whatever else the page does each frame is in that answer too.
+    if (wallElapsed > 0) {
+      const interval = wallElapsed * 1000;
+      // Drifts up a little each frame, so a window moved to a slower display
+      // is noticed, and snaps down to any shorter interval it sees.
+      this.refreshMs = Math.min(this.refreshMs * 1.01, interval);
+      // The frame a scene that needs the time aims at: one physics frame, or
+      // one vsync if the display is slower than that. Not one vsync on a
+      // faster display -- drawing 120 times a second costs twice the drawing
+      // and leaves the physics a sliver of each frame, which ran this robot at
+      // two thirds of real time where 60 frames a second keep up. A light scene
+      // is done long before the budget runs out and still gets every vsync.
+      const period = Math.max(this.refreshMs, 1000 / this.fps);
+      const late = interval > period + this.refreshMs / 2;
+      // Below this the frame is drawing and little else; above the ceiling it
+      // would miss its vsync even with nothing else to do.
+      const floor = 1;
+      const ceiling = Math.max(floor, period - this.renderMs - 2);
+      this.physicsBudgetMs = late
+        ? Math.max(floor, this.physicsBudgetMs * 0.8)
+        : Math.min(ceiling, this.physicsBudgetMs + 0.25);
+    }
 
-    if (owed > 0) {
-      this.simTimeAccumulator += owed * dt;
+    // How much sim time this frame owes: the wall time since the last one,
+    // plus whatever earlier frames left unstepped -- up to `maxCatchUpSteps`
+    // frames of that, past which it is time the simulation cannot buy back,
+    // dropped rather than queued. Stepping a fixed amount per frame instead
+    // would tie the speed of the simulation to the refresh rate.
+    this.stepAccumulator =
+      Math.min(this.stepAccumulator, this.maxCatchUpSteps * dt) +
+      wallElapsed / slow_motion_factor;
 
-      if (this.hybrid) {
-        let sub_dt = dt / n_substeps;
-        for (let i = 0; i < owed; i++) {
-          for (let j = 0; j < n_substeps; j++) {
-            this.hybrid.step(sub_dt, control_input as Float64Array);
-          }
+    // Whole substeps until the debt is paid or the budget is spent, and always
+    // at least one, so a scene whose every substep outlasts a frame still
+    // moves. The leftover stays on the accumulator for the next frame.
+    let stepped = 0;
+    if (this.hybrid) {
+      const deadline = performance.now() + this.physicsBudgetMs;
+      while (this.stepAccumulator >= subDt) {
+        this.hybrid.step(subDt, control_input as Float64Array);
+        this.stepAccumulator -= subDt;
+        stepped++;
+        if (performance.now() >= deadline) {
+          break;
         }
+      }
+    } else {
+      // Nothing to step, so the time passes all the same.
+      stepped = Math.floor(this.stepAccumulator / subDt);
+      this.stepAccumulator -= stepped * subDt;
+    }
+
+    if (stepped > 0) {
+      this.simTimeAccumulator += stepped * subDt;
+      if (this.hybrid) {
         this.updateHybrid();
       }
-
       this.lastStepTime = timestamp;
     }
 
