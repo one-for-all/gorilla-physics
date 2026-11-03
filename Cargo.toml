@@ -149,6 +149,14 @@ inherits = "release"
 debug = true
 strip = "none"
 
+# Optimized tests: `cargo tf` (alias in .cargo/config.toml). An unoptimized
+# build runs the simulation-heavy tests 5-20x slower. Assertions and overflow
+# checks stay on, as in `test`; plain `cargo test` is unchanged, for debugging.
+[profile.fasttest]
+inherits = "test"
+opt-level = 3
+debug = "line-tables-only"
+
 [features]
 gpu = []
 

@@ -84,19 +84,46 @@ pub struct Contact {
     pub point: Vector3<Float>,
     /// Which way the contact pushes, running from the first body to the second
     pub normal: UnitVector3<Float>,
+    /// How far apart the two still are along the normal, never negative: a
+    /// contact found within tolerance of touching, rather than touching.
+    ///
+    /// The solve lets the two close this much in a step and no more, rather
+    /// than holding them where they are. Holding them is what a contact that
+    /// is touching wants, and wrong for one a tolerance away: two gears in
+    /// mesh carry each tooth tip to within half a millimetre of the other
+    /// gear's root and back out again, and a contact that refused to close
+    /// that last part of the tolerance would refuse to turn them at all.
+    ///
+    /// Zero, i.e. hold where they are, for every routine that does not measure
+    /// it.
+    pub gap: Float,
 }
 
 impl Contact {
     pub fn new(point: Vector3<Float>, normal: UnitVector3<Float>) -> Self {
-        Self { point, normal }
+        Self {
+            point,
+            normal,
+            gap: 0.,
+        }
+    }
+
+    /// The same contact, with `gap` still to close before the two touch.
+    /// Anything below zero -- the two already through each other -- is held
+    /// where it is rather than pushed back out.
+    pub fn with_gap(self, gap: Float) -> Self {
+        Self {
+            gap: gap.max(0.),
+            ..self
+        }
     }
 
     /// The same contact seen from the other body, i.e. with the normal running
     /// from the second body to the first
     pub fn flipped(self) -> Self {
         Self {
-            point: self.point,
             normal: -self.normal,
+            ..self
         }
     }
 
@@ -106,6 +133,7 @@ impl Contact {
         Self {
             point: (iso * Point3::from(self.point)).coords,
             normal: iso.rotation * self.normal,
+            ..self
         }
     }
 }
@@ -113,12 +141,20 @@ impl Contact {
 /// A contact, and how far the two bodies have been driven into each other along
 /// its normal -- negative while they are merely within tolerance of touching
 ///
-/// The depth is what [`support_polygon`] ranks a patch's contacts by, and is
-/// dropped once that has run.
+/// The depth is what [`support_polygon`] ranks a patch's contacts by. Once that
+/// has run, all that is kept of it is the gap it leaves -- see
+/// [`DeepContact::into_contact`].
 #[derive(Clone, Copy, Debug)]
 pub struct DeepContact {
     pub contact: Contact,
     pub depth: Float,
+}
+
+impl DeepContact {
+    /// The contact, carrying what is left of the tolerance band as its gap
+    pub fn into_contact(self) -> Contact {
+        self.contact.with_gap(-self.depth)
+    }
 }
 
 /// Something a contact list holds at a point, and so holds only one of

@@ -5,7 +5,11 @@ use na::{vector, DMatrix, DVector, Matrix6xX, Point3, UnitQuaternion, Vector3};
 
 use crate::{
     collision::halfspace::HalfSpace,
-    hybrid::{collision::HALFSPACE_CONTACT_TOLERANCE, rigid::Rigid, visual::Visual},
+    hybrid::{
+        collision::{Aabb, HALFSPACE_CONTACT_TOLERANCE},
+        rigid::Rigid,
+        visual::Visual,
+    },
     inertia::SpatialInertia,
     joint::{
         constraint::{Constraint, RangeConstraint, RelativeRangeConstraint},
@@ -85,6 +89,12 @@ pub struct Articulated {
     /// shapes, so nothing keyed by joint index has to be rebuilt when a body is
     /// fixed or released. `Hybrid::step` is where it is enforced.
     pub fixed_to_world: Vec<usize>,
+
+    /// Whether its bodies collide with each other, and not only with
+    /// everything else. Off unless asked for, so that a hand-built robot whose
+    /// links were never shaped to clear one another keeps behaving as it was
+    /// tuned to. See [`Articulated::self_collision_pairs`] for which pairs.
+    pub self_collision: bool,
 
     /// Per body, a box around everything it collides with, taken when the
     /// articulated is built -- see [`Articulated::clears_halfspace`]. `None`
@@ -170,6 +180,7 @@ impl Articulated {
             range_constraints: vec![],
             applied_spring: None,
             fixed_to_world: vec![],
+            self_collision: false,
             collision_bounds,
         };
 
@@ -219,6 +230,51 @@ impl Articulated {
         // in the two transforms cannot rule out a contact a collider would
         // have reported.
         (deepest - point).dot(&normal) > 2. * HALFSPACE_CONTACT_TOLERANCE
+    }
+
+    /// The box around everything body `body` collides with, in world frame,
+    /// for ruling out a pair of bodies with one test before testing their
+    /// colliders pair by pair.
+    ///
+    /// `None` when there is no box to go by -- a body with nothing to collide
+    /// with, or one whose visuals have changed since the box was taken -- which
+    /// a caller has to read as "look closer", as [`Self::clears_halfspace`]
+    /// does.
+    pub fn world_collision_box(&self, body: usize) -> Option<Aabb> {
+        let bound = self.collision_bounds.get(body)?.as_ref()?;
+        let rigid = &self.bodies[body];
+        if rigid.visual.len() != bound.visuals {
+            return None;
+        }
+        Some(Aabb::new(bound.min, bound.max).transformed(&rigid.pose.to_isometry()))
+    }
+
+    /// The pairs of its own bodies to test against each other, each as
+    /// `(i, j)` with `i < j`; none unless [`Self::self_collision`] is on.
+    ///
+    /// Every pair but a body and its parent. Those two meet at the joint
+    /// between them, and a joint is drawn as the two parts nested into one
+    /// another -- a servo horn in its servo, an axle in its bearing -- so they
+    /// would be in contact everywhere they were built to turn against each
+    /// other. That is the one pair the shape of a robot always puts in
+    /// contact; any other pair touching is something the robot does, like a
+    /// gear turning the one it meshes with.
+    ///
+    /// Pairs already touching in the pose the robot was built in are *not*
+    /// left out, as some engines do: two gears drawn in mesh are touching from
+    /// the start, and they are the reason to collide a robot with itself at
+    /// all. A pair touching only because its parts were drawn overlapping
+    /// holds where it is rather than being pushed apart, since nothing in the
+    /// contact solve pushes; it can lock the joints between them.
+    pub fn self_collision_pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let n = if self.self_collision {
+            self.bodies.len()
+        } else {
+            0
+        };
+        (0..n)
+            .flat_map(move |i| (i + 1..n).map(move |j| (i, j)))
+            .filter(|&(i, j)| self.parents[i] != j && self.parents[j] != i)
     }
 
     /// Take hold of one body from outside at world point `point`, replacing

@@ -16,7 +16,7 @@ use crate::{
         collision::{
             cuboid_cuboid_collide, cuboid_point_collide, mesh_cuboid_collide,
             mesh_halfspace_collide, mesh_mesh_collide, mesh_point_collide, mesh_sphere_collide,
-            sphere_cuboid_collide, Contact,
+            sphere_cuboid_collide, Aabb, Contact, CONTACT_TOLERANCE,
         },
         control::{ArticulatedController, NullArticulatedController},
         deformable::deformable_deformable_ccd,
@@ -66,6 +66,89 @@ fn pair_friction(mu1: Option<Float>, mu2: Option<Float>, scene: Float) -> Float 
     (mu1.unwrap_or(scene) * mu2.unwrap_or(scene)).sqrt()
 }
 
+/// Whether two bodies' boxes -- see `Articulated::world_collision_box` -- rule
+/// out any contact between them. A body with no box to go by rules nothing out.
+///
+/// Grown by twice the contact tolerance, the furthest apart any pair of
+/// colliders counts as touching, so that rounding in placing the boxes cannot
+/// rule out a contact the colliders themselves would have reported.
+fn boxes_apart(box1: &Option<Aabb>, box2: &Option<Aabb>) -> bool {
+    match (box1, box2) {
+        (Some(box1), Some(box2)) => !box1.inflated(2. * CONTACT_TOLERANCE).overlaps(box2),
+        _ => false,
+    }
+}
+
+/// Every contact between the colliders of two bodies, each with the
+/// coefficient of friction the pair slides at.
+///
+/// The normals run from `rigid2` to `rigid`: a contact pushes `rigid` along its
+/// normal and `rigid2` back against it. Shared by the pass between two
+/// articulated and the pass between two bodies of one, which differ only in
+/// where the two bodies' velocities sit.
+fn body_body_contacts(rigid: &Rigid, rigid2: &Rigid, scene_mu: Float) -> Vec<(Contact, Float)> {
+    let mut contact_mu_list = vec![];
+    for (collider, iso_collider_to_body, _color, mu1, collidable) in rigid.visual.iter() {
+        if !collidable {
+            continue;
+        }
+        let iso = rigid.pose.to_isometry() * iso_collider_to_body;
+        let collider_pos = iso.translation.vector;
+
+        for (collider2, iso_collider_to_body2, _color2, mu2, collidable2) in rigid2.visual.iter() {
+            if !collidable2 {
+                continue;
+            }
+            let iso2 = rigid2.pose.to_isometry() * iso_collider_to_body2;
+            let collider_pos2 = iso2.translation.vector;
+
+            // Each of these reports normals running from the first collider
+            // named to the second; what goes into the solve runs from body 2
+            // to body 1
+            let found: Vec<Contact> = match (collider, collider2) {
+                (Visual::Sphere(sphere), Visual::Sphere(sphere2)) => {
+                    // swap 2 and 1, so that normal goes from 2 to 1
+                    sphere_collide(&collider_pos2, sphere2.r, &collider_pos, sphere.r)
+                        .map(|(cp, n)| Contact::new(cp, n))
+                        .into_iter()
+                        .collect()
+                }
+                // TODO: Cuboid - Sphere as well
+                (Visual::Sphere(sphere), Visual::Cuboid(cuboid)) => {
+                    sphere_cuboid_collide(&collider_pos, sphere, &iso2, cuboid)
+                        .into_iter()
+                        .map(Contact::flipped)
+                        .collect()
+                }
+                (Visual::Cuboid(cuboid), Visual::Cuboid(cuboid2)) => {
+                    cuboid_cuboid_collide(&iso, cuboid, &iso2, cuboid2)
+                        .into_iter()
+                        .map(Contact::flipped)
+                        .collect()
+                }
+                (Visual::RigidMesh(mesh), Visual::RigidMesh(mesh2)) => {
+                    mesh_mesh_collide(mesh, &iso, mesh2, &iso2)
+                        .into_iter()
+                        .map(Contact::flipped)
+                        .collect()
+                }
+                (Visual::Point(_point), Visual::Cuboid(_cuboid)) => {
+                    // TODO: Point - cuboid collision detection
+                    vec![]
+                }
+                _ => {
+                    // only handle the pairs above for now
+                    vec![]
+                }
+            };
+
+            let pair_mu = pair_friction(*mu1, *mu2, scene_mu);
+            contact_mu_list.extend(found.into_iter().map(|c| (c, pair_mu)));
+        }
+    }
+    contact_mu_list
+}
+
 /// How `Hybrid::step` turns a contact's coefficient of friction into what
 /// the velocity solve is allowed to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,7 +192,7 @@ pub enum ContactModel {
 ///
 /// ```text
 /// min_v,t,s 1/2 * (||v - v_free||_M)^2 + dt * γ^T * t + c^T * s
-///      s.t. Jv ∈ K
+///      s.t. Jv + b ∈ K
 ///           |Sv| <= t, elementwise
 ///           ||T_k v|| <= s_k, for each slipping contact k
 ///  where
@@ -119,6 +202,8 @@ pub enum ContactModel {
 ///      M is the mass matrix
 ///      J is the Jacobian that maps system velocity to constraint space velocity
 ///      K is the velocity constraint cone
+///      b is zero but for each contact's normal row, which holds the gap that
+///        contact may close this step over dt -- see `Contact::gap`
 ///      S is the selection matrix for non-zero dry friction joints
 ///      T_k maps system velocity to contact k's tangential velocity, and c_k
 ///      is the most impulse its friction may resist slipping with
@@ -151,9 +236,10 @@ struct VelocitySolve<'a> {
 
 impl VelocitySolve<'_> {
     /// Solve for the next velocity with the contacts as `contact_rows` -- each
-    /// a row of `-J`, so that `Jv` lands in the cone `contact_cones` gives it
-    /// -- and with each of `slips` charged its cap for every unit of
-    /// tangential velocity, `slips` being a contact's jacobian in its own frame
+    /// a row of `-J`, so that `Jv + contact_offsets` lands in the cone
+    /// `contact_cones` gives it -- and with each of `slips` charged its cap for
+    /// every unit of tangential velocity, `slips` being a contact's jacobian in
+    /// its own frame
     /// (normal, tangent, bitangent) and that cap.
     ///
     /// Returns the velocity, and the dual of the contact rows: the impulse each
@@ -161,6 +247,7 @@ impl VelocitySolve<'_> {
     fn solve(
         &self,
         contact_rows: &[Matrix1xX<Float>],
+        contact_offsets: &[Float],
         contact_cones: Vec<SupportedConeT<Float>>,
         slips: &[(&Matrix3xX<Float>, Float)],
         profile: &mut StepProfile,
@@ -228,7 +315,11 @@ impl VelocitySolve<'_> {
         } else {
             CscMatrix::zeros((0, num_var))
         };
-        let b = vec![0.; A.m];
+        // A contact's offset is how fast its normal row may close: the gap
+        // it has left, over the step. Everything else holds at zero.
+        assert_eq!(contact_offsets.len(), contact_dof);
+        let mut b = contact_offsets.to_vec();
+        b.resize(A.m, 0.);
         let mut cones = contact_cones;
         assert_eq!(
             contact_dof + constraint_dof + vel_constraint_dof + friction_dof + slip_dof,
@@ -468,7 +559,8 @@ impl Hybrid {
         // frame -- normal, then the two tangentials -- with its coefficient of
         // friction beside it. What the coefficient does is the solve's to
         // decide, and depends on `self.contact_model`.
-        let mut contact_Js: Vec<(Matrix3xX<Float>, Float)> = vec![];
+        // Each also carries the gap it may close this step -- see `Contact::gap`.
+        let mut contact_Js: Vec<(Matrix3xX<Float>, Float, Float)> = vec![];
         let mu = self.friction_mu; // friction coefficient
 
         // halfspace - deformable collision detection
@@ -485,7 +577,7 @@ impl Hybrid {
                         let mut J = Matrix3xX::zeros(total_dof);
                         J.fixed_view_mut::<3, 3>(0, icol).copy_from(&C);
 
-                        contact_Js.push((J, mu));
+                        contact_Js.push((J, mu, 0.));
                     }
                 }
                 i_deformable_offset += deformable.dof();
@@ -550,112 +642,92 @@ impl Hybrid {
                         let X = spatial_to_linear_velocity_multiplier(&contact.point);
                         J.view_mut((0, icol_arti), (3, dof)).copy_from(&(C * X * H));
 
-                        contact_Js.push((J, mu));
+                        contact_Js.push((J, mu, contact.gap));
                     }
                 }
                 icol_arti += dof;
             }
         }
 
+        // Each body's box, once, for the two passes below to rule pairs out by
+        let body_boxes: Vec<Vec<Option<Aabb>>> = self
+            .articulated
+            .iter()
+            .map(|a| (0..a.bodies.len()).map(|b| a.world_collision_box(b)).collect())
+            .collect();
+
         // articulated - articulated collision detection
         let mut icol_arti = offset_articulated;
         for (i_articulated, articulated) in self.articulated.iter().enumerate() {
             let dof = articulated.dof();
-            for (i_joint, (rigid, _joint)) in
-                izip!(articulated.bodies.iter(), articulated.joints.iter()).enumerate()
-            {
+            for (i_joint, rigid) in articulated.bodies.iter().enumerate() {
                 let mut icol_arti2 = icol_arti + dof;
-                for (_i_articulated2, articulated2) in
-                    self.articulated.iter().skip(i_articulated + 1).enumerate()
+                for (i_articulated2, articulated2) in
+                    self.articulated.iter().enumerate().skip(i_articulated + 1)
                 {
                     let dof2 = articulated2.dof();
-                    for (i_joint2, (rigid2, _joint2)) in
-                        izip!(articulated2.bodies.iter(), articulated2.joints.iter()).enumerate()
-                    {
-                        let mut contact_mu_list = vec![];
-                        for (collider, iso_collider_to_body, _color, mu1, collidable) in
-                            rigid.visual.iter()
-                        {
-                            if !collidable {
-                                continue;
-                            }
-                            let iso = rigid.pose.to_isometry() * iso_collider_to_body;
-                            let collider_pos = iso.translation.vector;
-
-                            for (collider2, iso_collider_to_body2, _color2, mu2, collidable2) in
-                                rigid2.visual.iter()
-                            {
-                                if !collidable2 {
-                                    continue;
-                                }
-                                let iso2 = rigid2.pose.to_isometry() * iso_collider_to_body2;
-                                let collider_pos2 = iso2.translation.vector;
-
-                                // Each of these reports normals running from the
-                                // first collider named to the second; what goes
-                                // into the solve runs from body 2 to body 1
-                                let found: Vec<Contact> = match (collider, collider2) {
-                                    (Visual::Sphere(sphere), Visual::Sphere(sphere2)) => {
-                                        // swap 2 and 1, so that normal goes from 2 to 1
-                                        sphere_collide(
-                                            &collider_pos2,
-                                            sphere2.r,
-                                            &collider_pos,
-                                            sphere.r,
-                                        )
-                                        .map(|(cp, n)| Contact::new(cp, n))
-                                        .into_iter()
-                                        .collect()
-                                    }
-                                    // TODO: Cuboid - Sphere as well
-                                    (Visual::Sphere(sphere), Visual::Cuboid(cuboid)) => {
-                                        sphere_cuboid_collide(&collider_pos, sphere, &iso2, cuboid)
-                                            .into_iter()
-                                            .map(Contact::flipped)
-                                            .collect()
-                                    }
-                                    (Visual::Cuboid(cuboid), Visual::Cuboid(cuboid2)) => {
-                                        cuboid_cuboid_collide(&iso, cuboid, &iso2, cuboid2)
-                                            .into_iter()
-                                            .map(Contact::flipped)
-                                            .collect()
-                                    }
-                                    (Visual::RigidMesh(mesh), Visual::RigidMesh(mesh2)) => {
-                                        mesh_mesh_collide(mesh, &iso, mesh2, &iso2)
-                                            .into_iter()
-                                            .map(Contact::flipped)
-                                            .collect()
-                                    }
-                                    (Visual::Point(_point), Visual::Cuboid(_cuboid)) => {
-                                        // TODO: Point - cuboid collision detection
-                                        vec![]
-                                    }
-                                    _ => {
-                                        // only handle the pairs above for now
-                                        vec![]
-                                    }
-                                };
-
-                                let pair_mu = pair_friction(*mu1, *mu2, mu);
-                                contact_mu_list.extend(found.into_iter().map(|c| (c, pair_mu)));
-                            }
+                    for (i_joint2, rigid2) in articulated2.bodies.iter().enumerate() {
+                        if boxes_apart(
+                            &body_boxes[i_articulated][i_joint],
+                            &body_boxes[i_articulated2][i_joint2],
+                        ) {
+                            continue;
                         }
+                        let contact_mu_list = body_body_contacts(rigid, rigid2, mu);
+                        if contact_mu_list.is_empty() {
+                            continue;
+                        }
+                        let H = articulated.total_jacobian_to_body(i_joint);
+                        let H2 = articulated2.total_jacobian_to_body(i_joint2);
                         for (contact, pair_mu) in contact_mu_list.iter() {
                             let C = contact_frame_multiplier(&contact.normal);
 
                             let mut J = Matrix3xX::zeros(total_dof);
-                            let H = articulated.total_jacobian_to_body(i_joint);
-                            let H2 = articulated2.total_jacobian_to_body(i_joint2);
-
                             let X = spatial_to_linear_velocity_multiplier(&contact.point);
 
-                            J.view_mut((0, icol_arti), (3, dof)).copy_from(&(C * X * H));
+                            J.view_mut((0, icol_arti), (3, dof)).copy_from(&(C * X * &H));
                             J.view_mut((0, icol_arti2), (3, dof2))
-                                .copy_from(&(-C * X * H2));
-                            contact_Js.push((J, *pair_mu));
+                                .copy_from(&(-C * X * &H2));
+                            contact_Js.push((J, *pair_mu, contact.gap));
                         }
                     }
                     icol_arti2 += dof2;
+                }
+            }
+            icol_arti += dof;
+        }
+
+        // articulated self-collision detection
+        //
+        // The same contacts as between two articulated, between two bodies of
+        // one -- see `Articulated::self_collision_pairs` for which two. Both
+        // bodies' velocities come out of the one articulated's, so the two
+        // jacobians land in the same columns, and the contact is held by
+        // their difference: what body i does along the normal relative to
+        // what body j does.
+        let mut icol_arti = offset_articulated;
+        for (i_articulated, articulated) in self.articulated.iter().enumerate() {
+            let dof = articulated.dof();
+            let boxes = &body_boxes[i_articulated];
+            for (i, j) in articulated.self_collision_pairs() {
+                if boxes_apart(&boxes[i], &boxes[j]) {
+                    continue;
+                }
+                let contact_mu_list =
+                    body_body_contacts(&articulated.bodies[i], &articulated.bodies[j], mu);
+                if contact_mu_list.is_empty() {
+                    continue;
+                }
+                let H_relative =
+                    articulated.total_jacobian_to_body(i) - articulated.total_jacobian_to_body(j);
+                for (contact, pair_mu) in contact_mu_list.iter() {
+                    let C = contact_frame_multiplier(&contact.normal);
+                    let X = spatial_to_linear_velocity_multiplier(&contact.point);
+
+                    let mut J = Matrix3xX::zeros(total_dof);
+                    J.view_mut((0, icol_arti), (3, dof))
+                        .copy_from(&(C * X * &H_relative));
+                    contact_Js.push((J, *pair_mu, contact.gap));
                 }
             }
             icol_arti += dof;
@@ -705,7 +777,7 @@ impl Hybrid {
                         let X = spatial_to_linear_velocity_multiplier(&contact.point);
                         J.view_mut((0, icol_arti), (3, dof)).copy_from(&(C * X * H));
 
-                        contact_Js.push((J, mu));
+                        contact_Js.push((J, mu, contact.gap));
                     }
                 }
                 icol_arti += dof;
@@ -760,7 +832,7 @@ impl Hybrid {
                         let X = spatial_to_linear_velocity_multiplier(&contact.point);
                         J.view_mut((0, icol_arti), (3, dof)).copy_from(&(C * X * H));
 
-                        contact_Js.push((J, mu));
+                        contact_Js.push((J, mu, contact.gap));
                     }
                 }
                 icol_arti += dof;
@@ -799,7 +871,7 @@ impl Hybrid {
                         let X = spatial_to_linear_velocity_multiplier(&cp);
 
                         J.view_mut((0, icol_arti), (3, dof)).copy_from(&(C * X * H));
-                        contact_Js.push((J, mu));
+                        contact_Js.push((J, mu, 0.));
                     }
                     i_deformable_offset += deformable.dof();
                 }
@@ -839,7 +911,7 @@ impl Hybrid {
                         let X = spatial_to_linear_velocity_multiplier(&cp);
 
                         J.view_mut((0, icol_arti), (3, dof)).copy_from(&(C * X * H));
-                        contact_Js.push((J, mu));
+                        contact_Js.push((J, mu, 0.));
                     }
                     i_cloth_offset += cloth.dof();
                 }
@@ -873,7 +945,7 @@ impl Hybrid {
                         J.fixed_view_mut::<3, 3>(0, icol).copy_from(&(*weight * C));
                     }
 
-                    contact_Js.push((J, mu));
+                    contact_Js.push((J, mu, 0.));
                 }
                 d2_offset += d2.dof();
             }
@@ -1081,32 +1153,40 @@ impl Hybrid {
                 // Note: multiply by -1 to fit the second order cone formulation
                 let rows: Vec<Matrix1xX<Float>> = contact_Js
                     .iter()
-                    .flat_map(|(J, mu)| [-J.row(0), -*mu * J.row(1), -*mu * J.row(2)])
+                    .flat_map(|(J, mu, _)| [-J.row(0), -*mu * J.row(1), -*mu * J.row(2)])
+                    .collect();
+                let offsets: Vec<Float> = contact_Js
+                    .iter()
+                    .flat_map(|(_, _, gap)| [gap / dt, 0., 0.])
                     .collect();
                 let cones = vec![SecondOrderConeT(3); contact_Js.len()];
-                problem.solve(&rows, cones, &[], &mut self.profile).0
+                problem.solve(&rows, &offsets, cones, &[], &mut self.profile).0
             }
             ContactModel::TwoPass => {
                 // Pass 1: no penetration and nothing else, for the normal
                 // impulse each contact carries when friction has no say
                 let rows: Vec<Matrix1xX<Float>> =
-                    contact_Js.iter().map(|(J, _)| -J.row(0)).collect();
+                    contact_Js.iter().map(|(J, _, _)| -J.row(0)).collect();
+                let offsets: Vec<Float> = contact_Js.iter().map(|(_, _, gap)| gap / dt).collect();
                 let cones = || match contact_Js.len() {
                     0 => vec![],
                     n => vec![NonnegativeConeT(n)],
                 };
-                let (v, lambda_n) = problem.solve(&rows, cones(), &[], &mut self.profile);
+                let (v, lambda_n) =
+                    problem.solve(&rows, &offsets, cones(), &[], &mut self.profile);
 
                 // Pass 2: the same, with each contact charged for slipping
                 // at the most friction that impulse allows
                 let slips: Vec<(&Matrix3xX<Float>, Float)> = izip!(contact_Js.iter(), lambda_n)
-                    .map(|((J, mu), lambda_n)| (J, mu * lambda_n))
+                    .map(|((J, mu, _), lambda_n)| (J, mu * lambda_n))
                     .filter(|(_, cap)| *cap > 0.)
                     .collect();
                 if slips.is_empty() {
                     v
                 } else {
-                    problem.solve(&rows, cones(), &slips, &mut self.profile).0
+                    problem
+                        .solve(&rows, &offsets, cones(), &slips, &mut self.profile)
+                        .0
                 }
             }
         };
@@ -1380,8 +1460,10 @@ mod hybrid_tests {
         let buf = read_file("data/teddy.vtk");
         let mut state = build_teddy(&buf);
 
-        // Act
-        let final_time = 0.1;
+        // Act - a smoke test that the mesh loads and steps. It starts 0.66 m up
+        // and would not reach the ground for 0.37 s anyway, so more steps of
+        // free fall only cost time.
+        let final_time = 0.01;
         let dt = 1e-3;
         let num_steps = (final_time / dt) as usize;
         for _s in 0..num_steps {
@@ -1567,6 +1649,8 @@ mod hybrid_tests {
 
     fn a_frictionless_body_slides_along_the_ground_under(model: ContactModel) {
         // Arrange
+        const T: Float = 0.25;
+        const DT: Float = 1. / 3600.;
         let v0 = 0.2;
         let w = 0.05;
         let slide = |mu: Float| {
@@ -1581,18 +1665,18 @@ mod hybrid_tests {
             );
             state.add_articulated(cube);
 
-            // Act - one second, at the rate the page steps the scene at
-            let dt = 1. / 3600.;
-            for _s in 0..3600 {
-                state.step(dt, &vec![]);
+            // Act - a quarter of a second, at the rate the page steps the scene
+            // at: long enough for the gripped block to have stopped (~0.06 s)
+            for _s in 0..(T / DT).round() as usize {
+                state.step(DT, &vec![]);
             }
             state.articulated[0].bodies[0].pose.to_isometry().translation
         };
 
-        // Assert - it has gone a second's travel at the speed it was pushed off
+        // Assert - it has gone the run's travel at the speed it was pushed off
         // at, having neither slowed down nor sunk into the floor
         let free = slide(0.);
-        assert_close!(free.x, v0, 1e-3);
+        assert_close!(free.x, v0 * T, 1e-3);
         assert_close!(free.z, w / 2., 1e-3);
         // Assert - and it is the coefficient doing that, not the contact having
         // stopped working: the same block on ABS's own 0.35 stops within a
@@ -1624,6 +1708,8 @@ mod hybrid_tests {
 
     fn two_bodies_slide_on_each_other_at_their_own_friction_under(model: ContactModel) {
         // Arrange
+        const T: Float = 0.25;
+        const DT: Float = 1. / 3600.;
         let v0 = 0.2;
         let w = 0.05;
         let slide = |mu: Float| {
@@ -1648,10 +1734,10 @@ mod hybrid_tests {
             );
             state.add_articulated(block);
 
-            // Act - one second, at the rate the page steps the scene at
-            let dt = 1. / 3600.;
-            for _s in 0..3600 {
-                state.step(dt, &vec![]);
+            // Act - a quarter of a second, at the rate the page steps the scene
+            // at: long enough for the gripped block to have stopped (~0.06 s)
+            for _s in 0..(T / DT).round() as usize {
+                state.step(DT, &vec![]);
             }
             state.articulated[1].bodies[0].pose.to_isometry().translation
         };
@@ -1659,7 +1745,7 @@ mod hybrid_tests {
         // Assert - frictionless, it keeps the speed it was pushed off at rather
         // than being held by a coefficient belonging to the scene and not to it
         let free = slide(0.);
-        assert_close!(free.x, v0, 1e-2);
+        assert_close!(free.x, v0 * T, 1e-2);
         // Assert - and the contact is still working: on ABS's own 0.35 the same
         // block stops within a centimetre, and stays up on the one below it
         let gripped = slide(0.35);

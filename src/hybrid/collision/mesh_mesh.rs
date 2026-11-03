@@ -3,11 +3,12 @@
 use na::{Isometry3, UnitVector3, Vector3};
 
 use crate::{
+    collision::bvh::Bvh,
     hybrid::{
         collision::shared::{
             candidate_faces, candidate_vertices, distinct_edges, edge_edge_contact,
             point_triangle_contact, push_welded, support_polygon, Aabb, CandidateFace, Contact,
-            DeepContact, CONTACT_TOLERANCE, SUPPORT_DIRECTIONS,
+            DeepContact, MeshEdge, CONTACT_TOLERANCE, SUPPORT_DIRECTIONS,
         },
         visual::rigid_mesh::RigidMesh,
     },
@@ -46,6 +47,9 @@ const NORMAL_CLUSTER_COSINE: Float = 0.99;
 /// inside test a cuboid does, so a mesh driven clean through another in one step
 /// -- far enough that no feature is left near a surface -- reports nothing. The
 /// contact has to be caught on approach rather than recovered from afterwards.
+/// What is caught on approach carries the distance still between the two as
+/// its [`Contact::gap`], so that being within tolerance does not also mean
+/// being held a tolerance apart.
 ///
 /// Two faces meeting flat put every vertex and every edge crossing in the
 /// overlap into contact at once, which is a row of the contact QP each, so the
@@ -115,11 +119,14 @@ fn vertex_face_contacts(
 ) {
     let vertices = candidate_vertices(faces);
     let tol_sq = tol * tol;
+    let near = NearIndex::of_points(&vertices);
 
     for face in against.iter() {
         let normal = UnitVector3::new_normalize(sign * face.normal);
+        let [a, b, c] = &face.points;
+        let reach = Aabb::new(a.inf(b).inf(c), a.sup(b).sup(c)).inflated(tol);
 
-        for point in vertices.iter() {
+        for point in near.within(&reach).map(|i| &vertices[i]) {
             let Some((_closest, offset)) = point_triangle_contact(point, &face.points, tol_sq)
             else {
                 continue;
@@ -153,10 +160,12 @@ fn edge_edge_contacts(
     let tol_sq = tol * tol;
     let edges1 = distinct_edges(faces1);
     let edges2 = distinct_edges(faces2);
+    let near = NearIndex::of_edges(&edges2);
 
     for edge1 in edges1.iter() {
         let [a, b] = &edge1.ends;
-        for edge2 in edges2.iter() {
+        let reach = Aabb::new(a.inf(b), a.sup(b)).inflated(tol);
+        for edge2 in near.within(&reach).map(|i| &edges2[i]) {
             let [c, d] = &edge2.ends;
             let Some(found) = edge_edge_contact((a, b), &edge1.outward, (c, d), tol_sq) else {
                 continue;
@@ -164,6 +173,53 @@ fn edge_edge_contacts(
 
             push_welded(contacts, found);
         }
+    }
+}
+
+/// The vertices or edges one side of a mesh-mesh test brings, indexed so that
+/// each feature of the other side is tested only against the ones that can
+/// reach it.
+///
+/// The shared box `mesh_mesh_collide` cuts both meshes down to is all of the
+/// overlap between their bounds, and that can still be most of two meshes: two
+/// gears in mesh share a box the height of a gear and as wide as their teeth
+/// overlap, holding several hundred features of each, and testing every one
+/// against every one was millions of tests a step. The contact tests themselves
+/// only ever report a feature within `tol` of the other, so one whose box comes
+/// nowhere near the other's, grown by `tol`, cannot contact it and is skipped.
+///
+/// Built on the same BVH a mesh keeps over its faces, with each vertex or edge
+/// standing in as a triangle with its corners run together.
+struct NearIndex {
+    bvh: Bvh,
+}
+
+impl NearIndex {
+    fn of_points(points: &[Vector3<Float>]) -> Self {
+        let faces: Vec<[usize; 3]> = (0..points.len()).map(|i| [i, i, i]).collect();
+        Self {
+            bvh: Bvh::build(points, &faces),
+        }
+    }
+
+    fn of_edges(edges: &[MeshEdge]) -> Self {
+        let ends: Vec<Vector3<Float>> = edges.iter().flat_map(|edge| edge.ends).collect();
+        let faces: Vec<[usize; 3]> = (0..edges.len())
+            .map(|i| [2 * i, 2 * i + 1, 2 * i + 1])
+            .collect();
+        Self {
+            bvh: Bvh::build(&ends, &faces),
+        }
+    }
+
+    /// The indices of the features whose boxes overlap `reach`, in the order
+    /// they were given -- the order an unpruned scan would visit them in, so
+    /// that which of two coincident contacts the weld keeps is the same as it
+    /// would be without the index
+    fn within(&self, reach: &Aabb) -> impl Iterator<Item = usize> {
+        let mut found = self.bvh.collect_overlapping(&reach.min, &reach.max);
+        found.sort_unstable();
+        found.into_iter()
     }
 }
 
@@ -179,7 +235,7 @@ fn edge_edge_contacts(
 fn reduce_to_support_polygons(contacts: Vec<DeepContact>) -> Vec<Contact> {
     // Too few to be worth grouping: nothing can be dropped anyway
     if contacts.len() <= SUPPORT_DIRECTIONS + 1 {
-        return contacts.into_iter().map(|held| held.contact).collect();
+        return contacts.into_iter().map(DeepContact::into_contact).collect();
     }
 
     // Group by normal. The running sum of a group's normals is what a candidate
@@ -202,7 +258,7 @@ fn reduce_to_support_polygons(contacts: Vec<DeepContact>) -> Vec<Contact> {
     let mut reduced = vec![];
     for (sum, members) in patches.iter() {
         if members.len() <= SUPPORT_DIRECTIONS + 1 {
-            reduced.extend(members.iter().map(|&i| contacts[i].contact));
+            reduced.extend(members.iter().map(|&i| contacts[i].into_contact()));
             continue;
         }
 
@@ -213,7 +269,7 @@ fn reduce_to_support_polygons(contacts: Vec<DeepContact>) -> Vec<Contact> {
         reduced.extend(
             support_polygon(&normal, patch)
                 .into_iter()
-                .map(|i| contacts[i].contact),
+                .map(|i| contacts[i].into_contact()),
         );
     }
 
@@ -356,6 +412,27 @@ mod tests {
         assert_eq!(contacts.len(), 1);
         assert_vec_close!(contacts[0].point, apex, 1e-9);
         assert_vec_close!(*contacts[0].normal, vector![0., 0., -1.], 1e-9);
+    }
+
+    /// A contact found within tolerance of touching carries the distance still
+    /// left to close, so the solve can let the two close it; one already
+    /// through the face carries none, and is held rather than pushed out
+    #[test]
+    fn mesh_mesh_collide_reports_the_gap_left() {
+        let spike = spike_mesh();
+        let slab = box_mesh(4., 4., 1.);
+        let spike_iso = Isometry3::translation(0.5, 0., 0.);
+
+        let gap = 4e-4;
+        let hovering = Isometry3::translation(0., 0., 1.5 + gap);
+        let contacts = mesh_mesh_collide(&spike, &spike_iso, &slab, &hovering);
+        assert_eq!(contacts.len(), 1);
+        assert!((contacts[0].gap - gap).abs() < 1e-9, "{}", contacts[0].gap);
+
+        let sunk = Isometry3::translation(0., 0., 1.4995);
+        let contacts = mesh_mesh_collide(&spike, &spike_iso, &slab, &sunk);
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].gap, 0.);
     }
 
     /// The contact is the same one wherever in the world the pair sits: moving

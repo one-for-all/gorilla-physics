@@ -1,2 +1,6 @@
+[alias]
+# The lib tests, optimized: see [profile.fasttest] in Cargo.toml
+tf = "test --lib --profile fasttest"
+
 [target.wasm32-unknown-unknown]
 rustflags = ['--cfg', 'getrandom_backend="wasm_js"']

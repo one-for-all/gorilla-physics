@@ -19,7 +19,7 @@ pub use mesh_cuboid::mesh_cuboid_collide;
 pub use mesh_halfspace::mesh_halfspace_collide;
 pub use mesh_mesh::mesh_mesh_collide;
 pub use mesh_sphere::{mesh_point_collide, mesh_sphere_collide};
-pub use shared::{Contact, HALFSPACE_CONTACT_TOLERANCE};
+pub use shared::{Aabb, Contact, CONTACT_TOLERANCE, HALFSPACE_CONTACT_TOLERANCE};
 pub use sphere_cuboid::{cuboid_point_collide, sphere_cuboid_collide, sphere_cuboid_collide_local};
 
 #[cfg(test)]
@@ -333,5 +333,108 @@ mod collision_tests {
         let cuboid_v = state.articulated[1].body_twists()[0];
         assert_vec_close!(cuboid_v.linear, sphere_v.linear, 1e-2);
         assert_vec_close!(cuboid_v.angular, Vector3::<Float>::zeros(), 1e-6);
+    }
+
+    /// One articulated: a base welded to the world and carrying nothing, and
+    /// bodies on prismatic joints along x, each a sphere of radius `r` -- given
+    /// as (name, parent, x along the parent, velocity). The base is body 0 and
+    /// the rest follow in the order given.
+    fn sliders(r: Float, sliders: &[(&str, &str, Float, Float)], self_collision: bool) -> Hybrid {
+        let mut state = Hybrid::empty();
+        state.disable_gravity();
+
+        let base_inertia = SpatialInertia::cuboid_at(&Vector3::zeros(), 1., 1., 1., 1., "base");
+        let mut bodies = vec![Rigid::new(base_inertia)];
+        let mut joints = vec![Joint::new_fixed(Transform3D::move_x("base", WORLD_FRAME, 0.))];
+        for &(name, parent, x, _) in sliders.iter() {
+            bodies.push(Rigid::new_sphere(1., r, name));
+            joints.push(Joint::new_prismatic(
+                Transform3D::move_x(name, parent, x),
+                Vector3::x_axis(),
+            ));
+        }
+        let mut articulated = Articulated::new(bodies, joints);
+        articulated.self_collision = self_collision;
+        for (i, &(_, _, _, v)) in sliders.iter().enumerate() {
+            articulated.set_joint_v(i + 1, JointVelocity::Float(v));
+        }
+        state.add_articulated(articulated);
+        state
+    }
+
+    /// Every pair but a body and its parent, and none at all unless asked for
+    #[test]
+    fn self_collision_pairs_skip_a_body_and_its_parent() {
+        // base(0) <- a(1) <- c(2), and b(3) off the base
+        let tree = [
+            ("a", "base", 0., 0.),
+            ("c", "a", 0., 0.),
+            ("b", "base", 0., 0.),
+        ];
+
+        let state = sliders(1., &tree, true);
+        let pairs: Vec<_> = state.articulated[0].self_collision_pairs().collect();
+        assert_eq!(pairs, vec![(0, 2), (1, 3), (2, 3)]);
+
+        let state = sliders(1., &tree, false);
+        assert_eq!(state.articulated[0].self_collision_pairs().count(), 0);
+    }
+
+    /// Two siblings driven into each other stop against each other once the
+    /// articulated collides with itself, and pass through each other when it
+    /// does not
+    #[test]
+    fn self_collision_stops_two_siblings() {
+        let r = 1.;
+        let v = -5.;
+        let siblings = [("a", "base", 0., 0.), ("b", "base", 3. * r, v)];
+
+        let dt = 1e-3;
+        let steps = 1000;
+
+        // Arrange
+        let mut colliding = sliders(r, &siblings, true);
+        let mut passing = sliders(r, &siblings, false);
+
+        // Act
+        for _ in 0..steps {
+            colliding.step(dt, &vec![]);
+            passing.step(dt, &vec![]);
+        }
+
+        // Assert
+        // Perfectly inelastic, so the two end up moving together, with the
+        // momentum b came in with
+        let x_a = colliding.articulated[0].bodies[1].pose.translation.x;
+        let x_b = colliding.articulated[0].bodies[2].pose.translation.x;
+        assert!(x_b - x_a > 2. * r - 1e-2, "b went into a: {x_a} {x_b}");
+        let speeds = colliding.articulated[0].v();
+        assert!((speeds[0] - speeds[1]).abs() < 1e-3, "{speeds}");
+        assert!((speeds[0] - v / 2.).abs() < 1e-2, "{speeds}");
+
+        // Without it, b sails through a, which never moves
+        let x_a = passing.articulated[0].bodies[1].pose.translation.x;
+        let x_b = passing.articulated[0].bodies[2].pose.translation.x;
+        assert!(x_a.abs() < 1e-9);
+        assert!(x_b < x_a, "b should be through a: {x_a} {x_b}");
+    }
+
+    /// A body and its parent are left to overlap: they meet at the joint
+    /// between them, so their colliding is the joint, not a contact
+    #[test]
+    fn self_collision_leaves_a_body_and_its_parent_alone() {
+        let r = 1.;
+        let v = -1.;
+        // c starts overlapping its parent a and slides on through it
+        let chain = [("a", "base", 0., 0.), ("c", "a", 1.5 * r, v)];
+
+        let mut state = sliders(r, &chain, true);
+        for _ in 0..1000 {
+            state.step(1e-3, &vec![]);
+        }
+
+        let speeds = state.articulated[0].v();
+        assert!(speeds[0].abs() < 1e-6, "{speeds}");
+        assert!((speeds[1] - v).abs() < 1e-6, "{speeds}");
     }
 }
