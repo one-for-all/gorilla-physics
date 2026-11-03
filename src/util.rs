@@ -176,6 +176,17 @@ pub fn dual_friction_cone_multipler(n: &UnitVector3<Float>, mu: Float) -> Matrix
     Matrix3::from_rows(&[n.transpose(), mu * t.transpose(), mu * b.transpose()])
 }
 
+/// Multiplying the point velocity to obtain it in the contact's own frame:
+/// the rows `[n, t, b]`, the normal first and then the two tangentials.
+///
+/// This is `dual_friction_cone_multipler` at `mu = 1`, and scaling its last
+/// two rows by a coefficient gives back the cone for that coefficient. That is
+/// why `Hybrid::step` can collect contacts in this form and leave what the
+/// coefficient does with them to the solve.
+pub fn contact_frame_multiplier(n: &UnitVector3<Float>) -> Matrix3<Float> {
+    dual_friction_cone_multipler(n, 1.)
+}
+
 /// Friction cone multiplier used to form a friction cone constraint in clarable
 pub fn friction_cone_multipler(n: &UnitVector3<Float>, mu: Float) -> Matrix3<Float> {
     let (t, b) = tangentials(&n);

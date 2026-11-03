@@ -1,7 +1,7 @@
 use clarabel::{
     algebra::{CscMatrix, MatrixMathMut},
     solver::{
-        DefaultSettingsBuilder, DefaultSolver, IPSolver,
+        DefaultSettings, DefaultSettingsBuilder, DefaultSolver, IPSolver,
         SupportedConeT::{self, NonnegativeConeT, SecondOrderConeT, ZeroConeT},
     },
 };
@@ -27,7 +27,7 @@ use crate::{
     },
     types::Float,
     util::{
-        dual_friction_cone_multipler, spatial_to_linear_velocity_multiplier,
+        contact_frame_multiplier, spatial_to_linear_velocity_multiplier,
         spatial_vector_transform_multiplier,
     },
 };
@@ -66,6 +66,203 @@ fn pair_friction(mu1: Option<Float>, mu2: Option<Float>, scene: Float) -> Float 
     (mu1.unwrap_or(scene) * mu2.unwrap_or(scene)).sqrt()
 }
 
+/// How `Hybrid::step` turns a contact's coefficient of friction into what
+/// the velocity solve is allowed to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactModel {
+    /// Each contact's velocity is held inside the dual friction cone,
+    /// `v_n >= mu * |v_t|`, in one solve.
+    ///
+    /// That one constraint is both "do not penetrate" and "friction", and the
+    /// only thing it can ask of a sliding contact is that it separate: a
+    /// contact slipping at `v_t` leaves the surface at `mu * |v_t|`, however
+    /// light the load on it. A skid-steer robot turning on the spot scrubs
+    /// every tyre sideways and so hops on all four of them, and two contacts
+    /// whose normals are further apart than the cone's opening weld the bodies
+    /// together. The default, because every scene and test was tuned on it.
+    Cone,
+
+    /// Non-penetration and friction solved apart, in two solves a step.
+    ///
+    /// The first holds each contact to `v_n >= 0` and nothing else, and reads
+    /// the normal impulse `lambda_n` each one needed out of the solver's dual.
+    /// The second keeps those rows and charges every contact
+    /// `mu * lambda_n * |v_t|` for slipping, through a slack in a second order
+    /// cone -- the max-dissipation form of Coulomb friction, the same way
+    /// joint dry friction is charged. So a contact sticks while what holding
+    /// it takes is under `mu * lambda_n`, and slides against that much
+    /// friction once it is not, with no lift at all.
+    ///
+    /// This is one round of Kaufman et al. (2008)'s staggered projections: the
+    /// cap comes from a solve without friction, so it misses what friction
+    /// itself does to the normal load -- the front wheels loaded up under
+    /// braking. At a substep of a few hundred microseconds that is small. Costs
+    /// a second contact solve whenever something is touching with friction.
+    TwoPass,
+}
+
+/// What every velocity solve in a step shares, whichever contact rows it is
+/// given: the mass matrix and free velocity, the joints' equality and range
+/// constraints, and their dry friction.
+///
+/// The optimization on the primal for the final velocity:
+///
+/// ```text
+/// min_v,t,s 1/2 * (||v - v_free||_M)^2 + dt * γ^T * t + c^T * s
+///      s.t. Jv ∈ K
+///           |Sv| <= t, elementwise
+///           ||T_k v|| <= s_k, for each slipping contact k
+///  where
+///      v is the final velocity, t is the auxiliary variable for modeling dry friction
+///      γ is the non-zero dry friction on each joint
+///      v_free is free velocity under no constraints
+///      M is the mass matrix
+///      J is the Jacobian that maps system velocity to constraint space velocity
+///      K is the velocity constraint cone
+///      S is the selection matrix for non-zero dry friction joints
+///      T_k maps system velocity to contact k's tangential velocity, and c_k
+///      is the most impulse its friction may resist slipping with
+/// ```
+///
+/// The friction term is the max-dissipation form of Coulomb friction: at the
+/// optimum t = |Sv|, so it contributes dt * Σ γ_j*|v_j|, whose subgradient puts
+///      M(v - v_free) = -dt * γ*sign(v) + J^T*λ
+/// into the stationarity condition -- a torque of magnitude γ_j opposing motion
+/// once the joint slides, and anything within [-γ_j, γ_j] holding it still while
+/// it sticks. The dt turns that torque into an impulse, so both terms of the
+/// objective are energies; without it friction would grow as the step shrinks.
+///
+/// Each joint gets its own t_j. One shared ||Sv|| <= t would couple them, letting
+/// a fast joint inflate t and pay for a second joint's motion. Per joint, |v_j| <=
+/// t_j is a pair of half-spaces, which is cheaper than a second order cone.
+///
+/// A slipping contact's s_k is the same thing in two dimensions: its slip is a
+/// vector in the tangent plane, so the bound is a second order cone, and c_k is
+/// already an impulse -- `mu * lambda_n` -- so it takes no dt.
+struct VelocitySolve<'a> {
+    M: &'a DMatrix<Float>,
+    v_free: &'a DVector<Float>,
+    constraint_Js: &'a [DMatrix<Float>],
+    vel_constraint_Js: &'a [Matrix1xX<Float>],
+    friction_joints: &'a [(usize, Float)],
+    dt: Float,
+    settings: DefaultSettings<Float>,
+}
+
+impl VelocitySolve<'_> {
+    /// Solve for the next velocity with the contacts as `contact_rows` -- each
+    /// a row of `-J`, so that `Jv` lands in the cone `contact_cones` gives it
+    /// -- and with each of `slips` charged its cap for every unit of
+    /// tangential velocity, `slips` being a contact's jacobian in its own frame
+    /// (normal, tangent, bitangent) and that cap.
+    ///
+    /// Returns the velocity, and the dual of the contact rows: the impulse each
+    /// one carried, in the cone's own coordinates.
+    fn solve(
+        &self,
+        contact_rows: &[Matrix1xX<Float>],
+        contact_cones: Vec<SupportedConeT<Float>>,
+        slips: &[(&Matrix3xX<Float>, Float)],
+        profile: &mut StepProfile,
+    ) -> (DVector<Float>, Vec<Float>) {
+        let total_dof = self.M.nrows();
+        let num_friction = self.friction_joints.len();
+        // v, then one t per friction joint, then one s per slipping contact
+        let num_var = total_dof + num_friction + slips.len();
+
+        let P = if num_var > total_dof {
+            // t and s only ever enter the objective linearly, so their block of P is zero
+            let mut P_full: DMatrix<Float> = DMatrix::zeros(num_var, num_var);
+            P_full
+                .view_mut((0, 0), (total_dof, total_dof))
+                .copy_from(self.M);
+            CscMatrix::from(P_full.row_iter())
+        } else {
+            CscMatrix::from(self.M.row_iter())
+        };
+        let g = -self.v_free.transpose() * self.M;
+        let mut q: Vec<Float> = Vec::from(g.as_slice());
+        q.extend(
+            self.friction_joints
+                .iter()
+                .map(|(_, friction)| friction * self.dt),
+        );
+        q.extend(slips.iter().map(|(_, cap)| *cap));
+
+        let contact_dof: usize = contact_rows.len();
+        let constraint_dof: usize = self.constraint_Js.iter().map(|j| j.shape().0).sum();
+        let vel_constraint_dof: usize = self.vel_constraint_Js.len();
+        let friction_dof: usize = num_friction * 2; // two half-spaces per joint
+        let slip_dof: usize = slips.len() * 3; // (s_k, T_k v) per contact
+
+        let mut rows: Vec<Matrix1xX<Float>> = contact_rows.to_vec();
+        for constraint_J in self.constraint_Js.iter() {
+            rows.extend(constraint_J.row_iter().map(|r| r.into_owned()));
+        }
+        rows.extend(self.vel_constraint_Js.iter().cloned());
+
+        let A = if rows.len() + friction_dof + slip_dof > 0 {
+            let mut J: DMatrix<Float> =
+                DMatrix::zeros(rows.len() + friction_dof + slip_dof, num_var);
+            for (irow, row) in rows.iter().enumerate() {
+                J.view_mut((irow, 0), (1, total_dof)).copy_from(row);
+            }
+            // |v_j| <= t_j, as the half-space pair v_j - t_j <= 0 and -v_j - t_j <= 0
+            for (i_friction, (icol_v, _)) in self.friction_joints.iter().enumerate() {
+                let irow = rows.len() + i_friction * 2;
+                let icol_t = total_dof + i_friction;
+                J[(irow, *icol_v)] = 1.;
+                J[(irow, icol_t)] = -1.;
+                J[(irow + 1, *icol_v)] = -1.;
+                J[(irow + 1, icol_t)] = -1.;
+            }
+            // (s_k, T_k v) in the second order cone, negated as the contacts are
+            for (i_slip, (contact_J, _)) in slips.iter().enumerate() {
+                let irow = rows.len() + friction_dof + i_slip * 3;
+                let icol_s = total_dof + num_friction + i_slip;
+                J[(irow, icol_s)] = -1.;
+                J.view_mut((irow + 1, 0), (2, total_dof))
+                    .copy_from(&-contact_J.rows(1, 2));
+            }
+            CscMatrix::from(J.row_iter())
+        } else {
+            CscMatrix::zeros((0, num_var))
+        };
+        let b = vec![0.; A.m];
+        let mut cones = contact_cones;
+        assert_eq!(
+            contact_dof + constraint_dof + vel_constraint_dof + friction_dof + slip_dof,
+            A.m
+        );
+        if constraint_dof > 0 {
+            cones.push(ZeroConeT(constraint_dof));
+        }
+        if vel_constraint_dof > 0 {
+            cones.push(NonnegativeConeT(vel_constraint_dof));
+        }
+        if friction_dof > 0 {
+            cones.push(NonnegativeConeT(friction_dof));
+        }
+        cones.extend(std::iter::repeat_n(SecondOrderConeT(3), slips.len()));
+
+        let mut solver = DefaultSolver::new(&P, &q, &A, &b, &cones, self.settings.clone()).unwrap();
+        profile.mark(Phase::Assemble);
+
+        let solution = if total_dof > 0 {
+            solver.solve();
+            // drop the trailing slacks t and s, keeping the velocity
+            (
+                DVector::from(solver.solution.x[..total_dof].to_vec()),
+                solver.solution.z[..contact_dof].to_vec(),
+            )
+        } else {
+            (DVector::zeros(0), vec![])
+        };
+        profile.mark(Phase::Solve);
+        solution
+    }
+}
+
 pub struct Hybrid {
     pub articulated: Vec<Articulated>,
     pub deformables: Vec<Deformable>,
@@ -79,6 +276,7 @@ pub struct Hybrid {
 
     gravity_enabled: bool,
     friction_mu: Float,
+    contact_model: ContactModel,
 
     solver: DefaultSolver,
 
@@ -113,6 +311,7 @@ impl Hybrid {
             controllers: vec![],
             gravity_enabled: true,
             friction_mu: 1.0,
+            contact_model: ContactModel::Cone,
             solver,
             profile: StepProfile::new(),
             time: 0.,
@@ -121,6 +320,11 @@ impl Hybrid {
 
     pub fn set_friction_mu(&mut self, mu: Float) {
         self.friction_mu = mu;
+    }
+
+    /// Choose how contacts resist sliding. See `ContactModel`.
+    pub fn set_contact_model(&mut self, model: ContactModel) {
+        self.contact_model = model;
     }
 
     /// Tighten the contact solver's convergence tolerance.
@@ -259,7 +463,12 @@ impl Hybrid {
         // contact handling
         // reference: Contact Models in Robotics, 2024
         //            equation (21) - Optimization on the primal
-        let mut contact_Js: Vec<Matrix3xX<Float>> = vec![];
+        //
+        // Each contact is collected as the jacobian to its velocity in its own
+        // frame -- normal, then the two tangentials -- with its coefficient of
+        // friction beside it. What the coefficient does is the solve's to
+        // decide, and depends on `self.contact_model`.
+        let mut contact_Js: Vec<(Matrix3xX<Float>, Float)> = vec![];
         let mu = self.friction_mu; // friction coefficient
 
         // halfspace - deformable collision detection
@@ -269,14 +478,14 @@ impl Hybrid {
             for (_i_deform, deformable) in self.deformables.iter().enumerate() {
                 for (i_node, node) in deformable.get_positions().iter().enumerate() {
                     if halfspace.has_inside(node) {
-                        let C = dual_friction_cone_multipler(n, mu);
+                        let C = contact_frame_multiplier(n);
 
                         // set jacobian for deformable part
                         let icol = offset_deformable + i_deformable_offset + i_node * 3;
                         let mut J = Matrix3xX::zeros(total_dof);
                         J.fixed_view_mut::<3, 3>(0, icol).copy_from(&C);
 
-                        contact_Js.push(J);
+                        contact_Js.push((J, mu));
                     }
                 }
                 i_deformable_offset += deformable.dof();
@@ -335,13 +544,13 @@ impl Hybrid {
                     // Assemble all the contact constraint joint jacobians for this body
                     for (contact, custom_mu) in contact_mu_list.iter() {
                         let mu = custom_mu.unwrap_or(mu);
-                        let C = dual_friction_cone_multipler(&contact.normal, mu);
+                        let C = contact_frame_multiplier(&contact.normal);
                         let mut J = Matrix3xX::zeros(total_dof);
                         let H = articulated.total_jacobian_to_body(i_joint);
                         let X = spatial_to_linear_velocity_multiplier(&contact.point);
                         J.view_mut((0, icol_arti), (3, dof)).copy_from(&(C * X * H));
 
-                        contact_Js.push(J);
+                        contact_Js.push((J, mu));
                     }
                 }
                 icol_arti += dof;
@@ -432,7 +641,7 @@ impl Hybrid {
                             }
                         }
                         for (contact, pair_mu) in contact_mu_list.iter() {
-                            let C = dual_friction_cone_multipler(&contact.normal, *pair_mu);
+                            let C = contact_frame_multiplier(&contact.normal);
 
                             let mut J = Matrix3xX::zeros(total_dof);
                             let H = articulated.total_jacobian_to_body(i_joint);
@@ -443,7 +652,7 @@ impl Hybrid {
                             J.view_mut((0, icol_arti), (3, dof)).copy_from(&(C * X * H));
                             J.view_mut((0, icol_arti2), (3, dof2))
                                 .copy_from(&(-C * X * H2));
-                            contact_Js.push(J);
+                            contact_Js.push((J, *pair_mu));
                         }
                     }
                     icol_arti2 += dof2;
@@ -490,13 +699,13 @@ impl Hybrid {
 
                     // Add contact constraint jacobians
                     for contact in contacts.iter() {
-                        let C = dual_friction_cone_multipler(&contact.normal, mu);
+                        let C = contact_frame_multiplier(&contact.normal);
                         let mut J = Matrix3xX::zeros(total_dof);
                         let H = articulated.total_jacobian_to_body(i_joint);
                         let X = spatial_to_linear_velocity_multiplier(&contact.point);
                         J.view_mut((0, icol_arti), (3, dof)).copy_from(&(C * X * H));
 
-                        contact_Js.push(J);
+                        contact_Js.push((J, mu));
                     }
                 }
                 icol_arti += dof;
@@ -545,13 +754,13 @@ impl Hybrid {
                     // console_log(&format!("number of contacts: {}", contacts.len()));
                     // Add contact constraint jacobians
                     for contact in contacts.iter() {
-                        let C = dual_friction_cone_multipler(&contact.normal, mu);
+                        let C = contact_frame_multiplier(&contact.normal);
                         let mut J = Matrix3xX::zeros(total_dof);
                         let H = articulated.total_jacobian_to_body(i_joint);
                         let X = spatial_to_linear_velocity_multiplier(&contact.point);
                         J.view_mut((0, icol_arti), (3, dof)).copy_from(&(C * X * H));
 
-                        contact_Js.push(J);
+                        contact_Js.push((J, mu));
                     }
                 }
                 icol_arti += dof;
@@ -575,7 +784,7 @@ impl Hybrid {
                     let contacts =
                         rigid_deformable_cd(body, deformable, &body_twists[i_joint], v_deform, dt);
                     for (cp, n, node_weights) in contacts.iter() {
-                        let C = dual_friction_cone_multipler(&n, mu);
+                        let C = contact_frame_multiplier(&n);
 
                         let mut J = Matrix3xX::zeros(total_dof);
                         // set jacobian for deformable part
@@ -590,7 +799,7 @@ impl Hybrid {
                         let X = spatial_to_linear_velocity_multiplier(&cp);
 
                         J.view_mut((0, icol_arti), (3, dof)).copy_from(&(C * X * H));
-                        contact_Js.push(J);
+                        contact_Js.push((J, mu));
                     }
                     i_deformable_offset += deformable.dof();
                 }
@@ -616,7 +825,7 @@ impl Hybrid {
                     for (cp, n, node_weights) in contacts.iter() {
                         let mut J = Matrix3xX::zeros(total_dof);
 
-                        let C = dual_friction_cone_multipler(n, mu);
+                        let C = contact_frame_multiplier(n);
 
                         // set jacobian for cloth part
                         for (i_node, weight) in node_weights.iter() {
@@ -630,7 +839,7 @@ impl Hybrid {
                         let X = spatial_to_linear_velocity_multiplier(&cp);
 
                         J.view_mut((0, icol_arti), (3, dof)).copy_from(&(C * X * H));
-                        contact_Js.push(J);
+                        contact_Js.push((J, mu));
                     }
                     i_cloth_offset += cloth.dof();
                 }
@@ -650,7 +859,7 @@ impl Hybrid {
                 for (_cp, n, n1_ws, n2_ws) in contacts.iter() {
                     let mut J = Matrix3xX::zeros(total_dof);
 
-                    let C = dual_friction_cone_multipler(n, mu);
+                    let C = contact_frame_multiplier(n);
 
                     // set jacobian for deformable1
                     for (i_node, weight) in n1_ws.iter() {
@@ -664,7 +873,7 @@ impl Hybrid {
                         J.fixed_view_mut::<3, 3>(0, icol).copy_from(&(*weight * C));
                     }
 
-                    contact_Js.push(J);
+                    contact_Js.push((J, mu));
                 }
                 d2_offset += d2.dof();
             }
@@ -825,34 +1034,7 @@ impl Hybrid {
             }
             icol_arti += articulated.dof();
         }
-        let num_friction = friction_joints.len();
         self.profile.mark(Phase::Constraints);
-
-        // Set up and solve the optimization on the primal for the final velocity
-        // min_v,t 1/2 * (||v - v_free||_M)^2 + dt * γ^T * t
-        //      s.t. Jv ∈ K
-        //           |Sv| <= t, elementwise
-        //  where
-        //      v is the final velocity, t is the auxiliary variable for modeling dry friction
-        //      γ is the non-zero dry friction on each joint
-        //      v_free is free velocity under no constraints
-        //      M is the mass matrix
-        //      J is the Jacobian that maps system velocity to constraint space velocity
-        //      K is the velocity constraint cone
-        //      S is the selection matrix for non-zero dry friction joints
-        //
-        // The friction term is the max-dissipation form of Coulomb friction: at the
-        // optimum t = |Sv|, so it contributes dt * Σ γ_j*|v_j|, whose subgradient puts
-        //      M(v - v_free) = -dt * γ*sign(v) + J^T*λ
-        // into the stationarity condition -- a torque of magnitude γ_j opposing motion
-        // once the joint slides, and anything within [-γ_j, γ_j] holding it still while
-        // it sticks. The dt turns that torque into an impulse, so both terms of the
-        // objective are energies; without it friction would grow as the step shrinks.
-        //
-        // Each joint gets its own t_j. One shared ||Sv|| <= t would couple them, letting
-        // a fast joint inflate t and pay for a second joint's motion. Per joint, |v_j| <=
-        // t_j is a pair of half-spaces, which is cheaper than a second order cone.
-        let num_var = total_dof + num_friction; // v, then one t per friction joint
 
         // Mass matrix needs to be computed per step because it depends on the current joint q
         let mut M: DMatrix<Float> = DMatrix::zeros(total_dof, total_dof);
@@ -885,81 +1067,49 @@ impl Hybrid {
         }
 
         // Solve convex optimization to resolve contact
-        let P = if num_friction > 0 {
-            // t only ever enters the objective linearly, so its block of P is zero
-            let mut P_full: DMatrix<Float> = DMatrix::zeros(num_var, num_var);
-            P_full
-                .view_mut((0, 0), (total_dof, total_dof))
-                .copy_from(&M);
-            CscMatrix::from(P_full.row_iter())
-        } else {
-            CscMatrix::from(M.row_iter())
+        let problem = VelocitySolve {
+            M: &M,
+            v_free: &v_free,
+            constraint_Js: &constraint_Js,
+            vel_constraint_Js: &vel_constraint_Js,
+            friction_joints: &friction_joints,
+            dt,
+            settings: self.solver.settings().clone(),
         };
-        let g = -v_free.transpose() * M;
-        let mut q: Vec<Float> = Vec::from(g.as_slice());
-        q.extend(friction_joints.iter().map(|(_, friction)| friction * dt));
-
-        let contact_dof: usize = contact_Js.len() * 3;
-        let constraint_dof: usize = constraint_Js.iter().map(|j| j.shape().0).sum();
-        let vel_constraint_dof: usize = vel_constraint_Js.len();
-        let friction_dof: usize = num_friction * 2; // two half-spaces per joint
-
-        let mut rows: Vec<Matrix1xX<Float>> = vec![];
-        for contact_J in contact_Js.iter() {
-            // Note: multiply by -1 to fit the second order cone formulation
-            rows.extend(contact_J.row_iter().map(|r| -r.into_owned()));
-        }
-        for constraint_J in constraint_Js.iter() {
-            rows.extend(constraint_J.row_iter().map(|r| r.into_owned()));
-        }
-        rows.extend(vel_constraint_Js);
-
-        let A = if rows.len() + friction_dof > 0 {
-            let mut J: DMatrix<Float> = DMatrix::zeros(rows.len() + friction_dof, num_var);
-            for (irow, row) in rows.iter().enumerate() {
-                J.view_mut((irow, 0), (1, total_dof)).copy_from(row);
+        let v_sol = match self.contact_model {
+            ContactModel::Cone => {
+                // Note: multiply by -1 to fit the second order cone formulation
+                let rows: Vec<Matrix1xX<Float>> = contact_Js
+                    .iter()
+                    .flat_map(|(J, mu)| [-J.row(0), -*mu * J.row(1), -*mu * J.row(2)])
+                    .collect();
+                let cones = vec![SecondOrderConeT(3); contact_Js.len()];
+                problem.solve(&rows, cones, &[], &mut self.profile).0
             }
-            // |v_j| <= t_j, as the half-space pair v_j - t_j <= 0 and -v_j - t_j <= 0
-            for (i_friction, (icol_v, _)) in friction_joints.iter().enumerate() {
-                let irow = rows.len() + i_friction * 2;
-                let icol_t = total_dof + i_friction;
-                J[(irow, *icol_v)] = 1.;
-                J[(irow, icol_t)] = -1.;
-                J[(irow + 1, *icol_v)] = -1.;
-                J[(irow + 1, icol_t)] = -1.;
+            ContactModel::TwoPass => {
+                // Pass 1: no penetration and nothing else, for the normal
+                // impulse each contact carries when friction has no say
+                let rows: Vec<Matrix1xX<Float>> =
+                    contact_Js.iter().map(|(J, _)| -J.row(0)).collect();
+                let cones = || match contact_Js.len() {
+                    0 => vec![],
+                    n => vec![NonnegativeConeT(n)],
+                };
+                let (v, lambda_n) = problem.solve(&rows, cones(), &[], &mut self.profile);
+
+                // Pass 2: the same, with each contact charged for slipping
+                // at the most friction that impulse allows
+                let slips: Vec<(&Matrix3xX<Float>, Float)> = izip!(contact_Js.iter(), lambda_n)
+                    .map(|((J, mu), lambda_n)| (J, mu * lambda_n))
+                    .filter(|(_, cap)| *cap > 0.)
+                    .collect();
+                if slips.is_empty() {
+                    v
+                } else {
+                    problem.solve(&rows, cones(), &slips, &mut self.profile).0
+                }
             }
-            CscMatrix::from(J.row_iter())
-        } else {
-            CscMatrix::zeros((0, num_var))
         };
-        let b = vec![0.; A.m];
-        let mut cones: Vec<SupportedConeT<Float>> = vec![SecondOrderConeT(3); contact_Js.len()];
-        assert_eq!(
-            contact_dof + constraint_dof + vel_constraint_dof + friction_dof,
-            A.m
-        );
-        if constraint_dof > 0 {
-            cones.append(&mut vec![ZeroConeT(constraint_dof)]);
-        }
-        if vel_constraint_dof > 0 {
-            cones.append(&mut vec![NonnegativeConeT(vel_constraint_dof)]);
-        }
-        if friction_dof > 0 {
-            cones.append(&mut vec![NonnegativeConeT(friction_dof)]);
-        }
-
-        self.solver =
-            DefaultSolver::new(&P, &q, &A, &b, &cones, self.solver.settings().clone()).unwrap();
-        self.profile.mark(Phase::Assemble);
-
-        let v_sol = if total_dof > 0 {
-            self.solver.solve();
-            // drop the trailing friction slacks t, keeping the velocity
-            DVector::from(self.solver.solution.x[..total_dof].to_vec())
-        } else {
-            DVector::zeros(0)
-        };
-        self.profile.mark(Phase::Solve);
 
         // Update articulated velocities and poses
         let mut i = offset_articulated;
@@ -1037,7 +1187,8 @@ mod hybrid_tests {
                 build_cube_cloth, build_cube_frenzy, build_gripper_cube, build_parallel_bar,
                 build_range_constrained_joint, build_teddy,
             },
-            Deformable, Hybrid, Rigid,
+            control::ArticulatedController,
+            ContactModel, Deformable, Hybrid, Rigid,
         },
         joint::{Joint, JointPosition, JointVelocity},
         spatial::{pose::Pose, spatial_vector::SpatialVector, transform::Transform3D},
@@ -1405,13 +1556,22 @@ mod hybrid_tests {
     /// `n / mu`, so such a contact reached the solve as a row of infinities and it
     /// answered with a velocity of exactly zero -- a body glued down, which is the
     /// opposite of what was asked for, and with nothing anywhere to say so.
+    ///
+    /// Run under both contact models, since each reads the coefficient its own way.
     #[test]
     fn a_frictionless_body_slides_along_the_ground() {
+        for model in [ContactModel::Cone, ContactModel::TwoPass] {
+            a_frictionless_body_slides_along_the_ground_under(model);
+        }
+    }
+
+    fn a_frictionless_body_slides_along_the_ground_under(model: ContactModel) {
         // Arrange
         let v0 = 0.2;
         let w = 0.05;
         let slide = |mu: Float| {
             let mut state = Hybrid::empty();
+            state.set_contact_model(model);
             state.add_halfspace(HalfSpace::new(Vector3::z_axis(), 0.));
             let mut cube = Articulated::new_cube_at("block", 0.02, w, &vector![0., 0., w / 2.]);
             cube.bodies[0].visual[0].3 = Some(mu);
@@ -1453,13 +1613,22 @@ mod hybrid_tests {
     /// any two faces meeting at a sharper edge than a right angle exceed. A
     /// dropped part landing on the corner of another was welded to it in mid-air,
     /// with nothing in the scene to say why.
+    ///
+    /// Run under both contact models, since each reads the coefficient its own way.
     #[test]
     fn two_bodies_slide_on_each_other_at_their_own_friction() {
+        for model in [ContactModel::Cone, ContactModel::TwoPass] {
+            two_bodies_slide_on_each_other_at_their_own_friction_under(model);
+        }
+    }
+
+    fn two_bodies_slide_on_each_other_at_their_own_friction_under(model: ContactModel) {
         // Arrange
         let v0 = 0.2;
         let w = 0.05;
         let slide = |mu: Float| {
             let mut state = Hybrid::empty();
+            state.set_contact_model(model);
             state.add_halfspace(HalfSpace::new(Vector3::z_axis(), 0.));
 
             // A heavy slab resting on the ground, and the block on top of it, so
@@ -1496,6 +1665,176 @@ mod hybrid_tests {
         let gripped = slide(0.35);
         assert!(gripped.x < 0.01);
         assert_close!(gripped.z, 1. + w / 2., 1e-3);
+    }
+
+    /// A block pushed along the ground under `TwoPass` stays on the ground and
+    /// stops where Coulomb friction says it should, `v0^2 / (2 mu g)` along.
+    ///
+    /// Under the cone a sliding contact has to leave the surface at `mu` times
+    /// its slip, so the same block skips along the floor in a run of little
+    /// hops instead -- which is the contrast asserted at the end, so this test
+    /// fails if the two models ever stop being different.
+    #[test]
+    fn a_sliding_block_stays_down_and_stops_at_the_coulomb_distance() {
+        // Arrange
+        let v0 = 0.2;
+        let w = 0.05;
+        let mu = 0.35;
+        let dt = 1. / 3600.;
+        let slide = |model: ContactModel| {
+            let mut state = Hybrid::empty();
+            state.set_contact_model(model);
+            // The page's own tolerance. At the default, the solver's residual
+            // is enough to set a block on four corners rocking by microradians
+            // under either model, and the impacts as each corner lands back
+            // add a few percent to the friction.
+            state.set_solver_tolerance(1e-10);
+            state.add_halfspace(HalfSpace::new(Vector3::z_axis(), 0.));
+            let mut cube = Articulated::new_cube_at("block", 0.02, w, &vector![0., 0., w / 2.]);
+            cube.bodies[0].visual[0].3 = Some(mu);
+            cube.set_joint_v(
+                0,
+                JointVelocity::Spatial(SpatialVector::linear(vector![v0, 0., 0.])),
+            );
+            state.add_articulated(cube);
+
+            // Act - a quarter second, at the rate the page steps the scene at:
+            // longer than the slide takes to stop
+            let mut lifted: Float = 0.;
+            for _s in 0..900 {
+                state.step(dt, &vec![]);
+                let z = state.articulated[0].bodies[0].pose.to_isometry().translation.z;
+                lifted = lifted.max(z - w / 2.);
+            }
+            let x = state.articulated[0].bodies[0].pose.to_isometry().translation.x;
+            (x, lifted)
+        };
+
+        // Assert - it slid as far as kinetic friction lets it, to within the
+        // half a step's travel that integrating the slow-down in steps costs,
+        // and never left the ground on the way
+        let (x, lifted) = slide(ContactModel::TwoPass);
+        assert_close!(x, v0 * v0 / (2. * mu * GRAVITY), v0 * dt);
+        assert!(lifted < 1e-6, "lifted {lifted} m");
+        // Assert - while the cone, with the same block, hops a fifth of a
+        // millimetre off the floor: `(mu * v0)^2 / 2g`, near enough
+        let (_, lifted) = slide(ContactModel::Cone);
+        assert!(lifted > 1e-4, "lifted {lifted} m");
+    }
+
+    /// Holds each wheel of a four-wheeled robot at a speed, left side forward
+    /// and right side back, with a torque proportional to how far off it is --
+    /// a robot told to turn right on the spot.
+    struct TurnOnTheSpot {
+        wheel_speed: Float,
+        gain: Float,
+    }
+
+    impl ArticulatedController for TurnOnTheSpot {
+        fn control(&mut self, articulated: &Articulated, _input: &Vec<Float>) -> DVector<Float> {
+            let v = articulated.v();
+            let mut tau = DVector::zeros(articulated.dof());
+            // the chassis' floating joint is the first six; the wheels follow
+            // in the order front-left, rear-left, front-right, rear-right
+            for (i, side) in [(6, 1.), (7, 1.), (8, -1.), (9, -1.)] {
+                tau[i] = self.gain * (side * self.wheel_speed - v[i]);
+            }
+            tau
+        }
+    }
+
+    /// A skid-steer robot turning on the spot keeps all four wheels on the
+    /// ground under `TwoPass`.
+    ///
+    /// The mobile manipulator in how-to-build-a-robot, which this is sized
+    /// after: fixed wheels, so it turns by dragging every tyre sideways. Under
+    /// the cone each of those sliding contacts is thrown up at `mu` times its
+    /// sideways speed, and the robot bumps on its wheels all the way round --
+    /// which is the contrast asserted at the end.
+    #[test]
+    fn a_skid_steer_turning_on_the_spot_keeps_its_wheels_on_the_ground() {
+        // Arrange
+        let wheelbase = 0.152;
+        let track = 0.128;
+        let r = 0.0215;
+        let turn = |model: ContactModel| {
+            let mut state = Hybrid::empty();
+            state.set_contact_model(model);
+            state.set_solver_tolerance(1e-10); // the page's own
+            state.add_halfspace(HalfSpace::new(Vector3::z_axis(), 0.));
+
+            // A chassis carried at axle height, clear of the ground, on four
+            // wheels standing on it
+            let chassis = Rigid::new_cuboid(0.3, wheelbase, track, 0.02, "chassis");
+            let mut bodies = vec![chassis];
+            let mut joints = vec![Joint::new_floating(Transform3D::move_xyz(
+                "chassis",
+                WORLD_FRAME,
+                0.,
+                0.,
+                r,
+            ))];
+            for (name, x, y) in [
+                ("front_left", wheelbase / 2., track / 2.),
+                ("rear_left", -wheelbase / 2., track / 2.),
+                ("front_right", wheelbase / 2., -track / 2.),
+                ("rear_right", -wheelbase / 2., -track / 2.),
+            ] {
+                bodies.push(Rigid::new_sphere(0.02, r, name));
+                joints.push(Joint::new_revolute(
+                    Transform3D::move_xyz(name, "chassis", x, y, 0.),
+                    Vector3::y_axis(),
+                ));
+            }
+            state.add_articulated(Articulated::new(bodies, joints));
+            // About 100 rpm at the wheel. The gain is kept under what one
+            // explicit step can take of a wheel spinning free, I/dt.
+            state.set_controller(
+                0,
+                TurnOnTheSpot {
+                    wheel_speed: 10.,
+                    gain: 0.005,
+                },
+            );
+
+            // Act - half a second, at the rate the page steps the scene at
+            let dt = 1. / 3600.;
+            let mut lifted: Float = 0.;
+            let mut yaw: Float = 0.;
+            let mut last_yaw: Float = 0.;
+            for _s in 0..1800 {
+                state.step(dt, &vec![]);
+                let robot = &state.articulated[0];
+                for wheel in robot.bodies[1..].iter() {
+                    let z = wheel.pose.to_isometry().translation.z;
+                    lifted = lifted.max(z - r);
+                }
+                let now = robot.bodies[0].pose.to_isometry().rotation.euler_angles().2;
+                let mut turned = now - last_yaw;
+                if turned > PI {
+                    turned -= 2. * PI;
+                } else if turned < -PI {
+                    turned += 2. * PI;
+                }
+                yaw += turned;
+                last_yaw = now;
+            }
+            (yaw, lifted)
+        };
+
+        // Assert - it turned right, the way the wheels drive it -- left side
+        // forward is clockwise seen from above -- with no wheel ever leaving
+        // the ground
+        let (yaw, lifted) = turn(ContactModel::TwoPass);
+        assert!(yaw < -0.25, "turned {yaw} rad");
+        assert!(lifted < 1e-6, "lifted {lifted} m");
+        // Assert - while under the cone the same robot comes off the ground.
+        // It also barely turns -- a tenth of the angle -- since every
+        // sideways scrub has to be paid for by lifting the whole robot, which
+        // in the mass matrix's terms costs more than braking the wheels does.
+        let (yaw_cone, lifted) = turn(ContactModel::Cone);
+        assert!(lifted > 1e-6, "lifted {lifted} m");
+        assert!(yaw_cone.abs() < yaw.abs() / 5., "turned {yaw_cone} rad");
     }
 
     /// A body welded to the world stays exactly where it was fixed, and what
