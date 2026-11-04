@@ -1,4 +1,4 @@
-use na::{Isometry3, MatrixXx6};
+use na::{Isometry3, MatrixXx6, UnitVector3};
 
 use crate::{
     joint::constraint::{
@@ -35,6 +35,24 @@ impl Constraint {
         match self {
             Self::Revolute(constraint) => &constraint.to_body1,
             Self::Cylindrical(constraint) => &constraint.to_body1,
+        }
+    }
+
+    pub fn iso_to_body2(&self) -> &Isometry3<Float> {
+        match self {
+            Self::Revolute(constraint) => &constraint.to_body2,
+            Self::Cylindrical(constraint) => &constraint.to_body2,
+        }
+    }
+
+    /// The axis the two bodies stay free about, expressed in the frame after
+    /// body 1's -- and in the frame after body 2's too, since the two frames are
+    /// the same frame whenever the loop is closed and turned to its starting
+    /// angle.
+    pub fn axis(&self) -> &UnitVector3<Float> {
+        match self {
+            Self::Revolute(constraint) => &constraint.axis,
+            Self::Cylindrical(constraint) => &constraint.axis,
         }
     }
 

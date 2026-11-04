@@ -384,6 +384,43 @@ mod collision_tests {
         assert_eq!(state.articulated[0].self_collision_pairs().count(), 0);
     }
 
+    /// A loop closure is a joint like any other, and so is a pivot exported as
+    /// two joints with a link of no shape between them, so neither pair of parts
+    /// is tested: both are drawn nested into each other at the pin
+    #[test]
+    fn self_collision_pairs_skip_a_closure_and_a_pivot_of_two_joints() {
+        // base(0) <- shapeless(1) <- arm(2), and far(3) off the base
+        let shapeless = SpatialInertia::cuboid_at(&Vector3::zeros(), 1., 1., 1., 1., "shapeless");
+        let bodies = vec![
+            Rigid::new_sphere(1., 1., "base"),
+            Rigid::new(shapeless),
+            Rigid::new_sphere(1., 1., "arm"),
+            Rigid::new_sphere(1., 1., "far"),
+        ];
+        let joints = vec![
+            Joint::new_fixed(Transform3D::move_x("base", WORLD_FRAME, 0.)),
+            Joint::new_prismatic(Transform3D::move_x("shapeless", "base", 0.), Vector3::x_axis()),
+            Joint::new_prismatic(Transform3D::move_x("arm", "shapeless", 0.), Vector3::x_axis()),
+            Joint::new_prismatic(Transform3D::move_x("far", "base", 0.), Vector3::x_axis()),
+        ];
+        let mut articulated = Articulated::new(bodies, joints);
+        articulated.self_collision = true;
+        let pairs: Vec<_> = articulated.self_collision_pairs().collect();
+        assert_eq!(pairs, vec![(1, 3), (2, 3)]);
+
+        articulated.add_constraints(vec![crate::joint::constraint::Constraint::Revolute(
+            crate::joint::constraint::constraint_revolute::RevoluteConstraintJoint::new(
+                "arm",
+                na::Isometry3::identity(),
+                "far",
+                na::Isometry3::identity(),
+                Vector3::x_axis(),
+            ),
+        )]);
+        let pairs: Vec<_> = articulated.self_collision_pairs().collect();
+        assert_eq!(pairs, vec![(1, 3)]);
+    }
+
     /// Two siblings driven into each other stop against each other once the
     /// articulated collides with itself, and pass through each other when it
     /// does not

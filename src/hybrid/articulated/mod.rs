@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use itertools::izip;
-use na::{vector, DMatrix, DVector, Matrix6xX, Point3, UnitQuaternion, Vector3};
+use na::{vector, DMatrix, DVector, Matrix1xX, Matrix6xX, Point3, UnitQuaternion, Vector3};
 
 use crate::{
     collision::halfspace::HalfSpace,
@@ -23,13 +23,40 @@ use crate::{
     types::Float,
     util::{
         inertia_mul, quaternion_derivative, spatial_force_cross, spatial_motion_cross,
-        spatial_to_linear_velocity,
+        spatial_to_linear_velocity, spatial_vector_transform_multiplier,
     },
     GRAVITY, WORLD_FRAME,
 };
 
 pub mod helper;
 pub mod lump;
+
+/// How large an entry has to be for a row of a loop closure's jacobian to say
+/// anything -- radians per radian on an angular row, metres per radian on a
+/// linear one.
+///
+/// A closure whose joints all turn about one direction cannot tilt, so the two
+/// rows that forbid tilting have nothing to forbid. They ought to be zero, but a
+/// CAD export writes its angles to a few decimals, which leaves them a few times
+/// 1e-6: small enough to be nothing physically, and large enough that the
+/// null space taken of the equality rows counts them as a direction held, and
+/// the mechanism locks. See `Hybrid::step`'s `solve_dense`.
+const CLOSURE_ROW_TOLERANCE: Float = 1e-4;
+
+/// The fraction of a closure's position error taken out in a step.
+///
+/// Less than all of it, since the correction is worked out from a linearisation
+/// at one pose, and since one large jump is what a light linkage cannot take
+/// gracefully. A step's worth of drift is far smaller than what this leaves.
+const CLOSURE_CORRECTION: Float = 0.2;
+
+/// How large a closure's position error -- metres, or radians of tilt -- has to
+/// be before it is worth correcting.
+const CLOSURE_ERROR_TOLERANCE: Float = 1e-6;
+
+/// How small a singular value of a closure's correction, against the largest,
+/// marks a direction the rows repeat rather than one they ask for.
+const CLOSURE_SINGULAR_VALUE: Float = 1e-8;
 
 /// A hand laid on one body from outside the simulation: a damped spring pulling
 /// a point on that body towards wherever the hand is asking for it, held until
@@ -71,6 +98,10 @@ pub struct Articulated {
     pub mass_matrix: DMatrix<Float>,
 
     pub constraints: Vec<Constraint>, // Joint constraints for kinematic loops
+    /// The two bodies of each of `constraints`, lower index first, kept for
+    /// [`Articulated::self_collision_pairs`] so it does not look a frame name up
+    /// for every pair of bodies on every step.
+    closure_pairs: Vec<(usize, usize)>,
     pub relative_range_constraints: Vec<RelativeRangeConstraint>, // range constraint between two q
     pub range_constraints: Vec<RangeConstraint>, // range constraint on a single q
 
@@ -217,6 +248,7 @@ impl Articulated {
             jacobians: vec![],
             mass_matrix: DMatrix::<Float>::zeros(0, 0),
             constraints: vec![],
+            closure_pairs: vec![],
             relative_range_constraints: vec![],
             range_constraints: vec![],
             applied_spring: None,
@@ -308,13 +340,13 @@ impl Articulated {
     /// The pairs of its own bodies to test against each other, each as
     /// `(i, j)` with `i < j`; none unless [`Self::self_collision`] is on.
     ///
-    /// Every pair but a body and its parent. Those two meet at the joint
-    /// between them, and a joint is drawn as the two parts nested into one
-    /// another -- a servo horn in its servo, an axle in its bearing -- so they
-    /// would be in contact everywhere they were built to turn against each
-    /// other. That is the one pair the shape of a robot always puts in
-    /// contact; any other pair touching is something the robot does, like a
-    /// gear turning the one it meshes with.
+    /// Every pair but two bodies joined by a joint -- see [`Self::joined`].
+    /// Those two meet at the joint between them, and a joint is drawn as the two
+    /// parts nested into one another -- a servo horn in its servo, an axle in
+    /// its bearing -- so they would be in contact everywhere they were built to
+    /// turn against each other. That is the one pair the shape of a robot always
+    /// puts in contact; any other pair touching is something the robot does,
+    /// like a gear turning the one it meshes with.
     ///
     /// Pairs already touching in the pose the robot was built in are *not*
     /// left out, as some engines do: two gears drawn in mesh are touching from
@@ -330,7 +362,32 @@ impl Articulated {
         };
         (0..n)
             .flat_map(move |i| (i + 1..n).map(move |j| (i, j)))
-            .filter(|&(i, j)| self.parents[i] != j && self.parents[j] != i)
+            .filter(|&(i, j)| !self.joined(i, j))
+    }
+
+    /// Whether a joint runs directly between bodies `i` and `j`, with `i < j`.
+    ///
+    /// A closure is a joint like any other, only one the tree could not hold, so
+    /// its two bodies count. So does a body and the nearest ancestor it could
+    /// touch: a pivot that also slides is exported as two joints, with a link of
+    /// no shape and no purpose between them, and the two parts on either side of
+    /// it are as nested as those of any other joint.
+    fn joined(&self, i: usize, j: usize) -> bool {
+        self.closure_pairs.contains(&(i, j))
+            || self.parents[i] == j
+            || self.parents[j] == i
+            || self.nearest_solid_ancestor(i) == j
+            || self.nearest_solid_ancestor(j) == i
+    }
+
+    /// The first body above `body` with something to collide with. The root's
+    /// answer, when nothing above it has, is the root itself.
+    fn nearest_solid_ancestor(&self, body: usize) -> usize {
+        let mut ancestor = self.parents[body];
+        while self.collision_bounds[ancestor].is_none() && self.parents[ancestor] != ancestor {
+            ancestor = self.parents[ancestor];
+        }
+        ancestor
     }
 
     /// Take hold of one body from outside at world point `point`, replacing
@@ -403,7 +460,139 @@ impl Articulated {
     }
 
     pub fn add_constraints(&mut self, constraints: Vec<Constraint>) {
+        for constraint in constraints.iter() {
+            let body = |frame: &str| self.bodies.iter().position(|b| b.inertia.frame == frame);
+            if let (Some(i), Some(j)) = (body(constraint.body1_frame()), body(constraint.body2_frame()))
+            {
+                self.closure_pairs.push((i.min(j), i.max(j)));
+            }
+        }
         self.constraints.extend(constraints);
+    }
+
+    /// What loop closure `constraint` asks of this articulated's velocities: the
+    /// rows of `J` in `J v = 0`, and how far along each the closure has already
+    /// come apart.
+    ///
+    /// Only the rows that say something are returned -- see
+    /// [`CLOSURE_ROW_TOLERANCE`]. Whatever a dropped row would have held, the
+    /// mechanism has no joint that could move it either way.
+    ///
+    /// The jacobians have to be up to date with the pose.
+    pub fn closure_rows(&self, constraint: &Constraint) -> (DMatrix<Float>, DVector<Float>) {
+        let body = |frame: &str| {
+            self.bodies
+                .iter()
+                .position(|b| b.inertia.frame == frame)
+                .unwrap()
+        };
+        let i_body1 = body(constraint.body1_frame());
+        let i_body2 = body(constraint.body2_frame());
+
+        // Each constrained body's spatial velocity, expressed in world frame,
+        // carried into the constraint's frame and then down to the rows it holds
+        let H = self.total_jacobian_to_body(i_body1) - self.total_jacobian_to_body(i_body2);
+        let frame1 = self.bodies[i_body1].pose.to_isometry() * constraint.iso_to_body1();
+        let frame2 = self.bodies[i_body2].pose.to_isometry() * constraint.iso_to_body2();
+        let X = spatial_vector_transform_multiplier(&frame1.inverse());
+        let C = constraint.constraint_matrix();
+        let J = &C * X * H;
+
+        // The same two motions as a displacement rather than a velocity, in the
+        // same frame and with the same sign: body 1's point less body 2's, and
+        // how far body 1's axis has tipped from body 2's.
+        let axis = constraint.axis().into_inner();
+        let axis2 = frame1.rotation.inverse() * frame2.rotation * axis;
+        let tilt = axis2.cross(&axis);
+        let gap = frame1
+            .rotation
+            .inverse_transform_vector(&(frame1.translation.vector - frame2.translation.vector));
+        let error = &C * vector![tilt.x, tilt.y, tilt.z, gap.x, gap.y, gap.z];
+
+        let saying: Vec<usize> = (0..J.nrows())
+            .filter(|&row| J.row(row).iter().any(|e| e.abs() > CLOSURE_ROW_TOLERANCE))
+            .collect();
+        (
+            J.select_rows(saying.iter()),
+            DVector::from_iterator(saying.len(), saying.iter().map(|&row| error[row])),
+        )
+    }
+
+    /// Close whatever the velocities have let its loop closures come apart.
+    ///
+    /// The solve holds a closure's relative velocity at zero, and that only
+    /// holds the closure to first order: a pin swung around an arc by straight
+    /// steps ends each one a little off the arc, and nothing brings it back. So
+    /// the poses are moved, here, after the velocities are done with. Moving
+    /// them rather than asking the next solve for a velocity that closes the
+    /// gap is what keeps this out of the dynamics: no velocity is changed, so no
+    /// energy goes in, and the contact rows that the velocity answers to are left
+    /// alone.
+    ///
+    /// The displacement is the one that closes the error at the least kinetic
+    /// metric, `dq^T M dq`, which puts it on what is light -- a linkage gives way
+    /// before the servo with a rotor behind it does. Bodies welded to the world
+    /// are held out of it, or a weld would creep every time the loop was
+    /// corrected.
+    pub fn correct_closure_drift(&mut self) {
+        if self.constraints.is_empty() {
+            return;
+        }
+        self.update_jacobians();
+        let closures: Vec<(DMatrix<Float>, DVector<Float>)> = self
+            .constraints
+            .iter()
+            .map(|constraint| self.closure_rows(constraint))
+            .collect();
+        let furthest = closures
+            .iter()
+            .flat_map(|(_, error)| error.iter())
+            .fold(0., |furthest: Float, e| furthest.max(e.abs()));
+        if furthest < CLOSURE_ERROR_TOLERANCE {
+            return;
+        }
+
+        let mut rows: Vec<Matrix1xX<Float>> = vec![];
+        let mut asked: Vec<Float> = vec![];
+        for (J, error) in closures.iter() {
+            for row in 0..J.nrows() {
+                rows.push(J.row(row).into_owned());
+                asked.push(-CLOSURE_CORRECTION * error[row]);
+            }
+        }
+        for &body in self.fixed_to_world.iter() {
+            let H = self.total_jacobian_to_body(body);
+            for row in 0..6 {
+                rows.push(H.row(row).into_owned());
+                asked.push(0.);
+            }
+        }
+
+        // With M = L L^T and dq = L^-T y, `A dq = asked` at the least dq^T M dq
+        // is `A L^-T y = asked` at the least y^T y: which is what an SVD solve
+        // gives, and leaves any row repeated by another to the cut-off.
+        let A = DMatrix::from_rows(&rows);
+        let Some(cholesky) = self.mass_matrix.clone().cholesky() else {
+            return;
+        };
+        let L = cholesky.l();
+        let Some(scaled) = L.solve_lower_triangular(&A.transpose()) else {
+            return;
+        };
+        let svd = scaled.transpose().svd(true, true);
+        let cutoff = CLOSURE_SINGULAR_VALUE * svd.singular_values.max();
+        let Ok(y) = svd.solve(&DVector::from_vec(asked), cutoff) else {
+            return;
+        };
+        let Some(dq) = L.tr_solve_lower_triangular(&y) else {
+            return;
+        };
+
+        // `integrate` is the one place that knows how each joint moves, but it
+        // also writes the velocity it is handed, so that is put back
+        let v = self.v();
+        self.integrate(dq, 1.);
+        self.integrate(v, 0.);
     }
 
     pub fn add_relative_range_constraints(&mut self, constraints: Vec<RelativeRangeConstraint>) {

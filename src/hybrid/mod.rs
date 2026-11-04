@@ -34,7 +34,6 @@ use crate::{
     spatial::spatial_vector::SpatialVector,
     util::{
         contact_frame_multiplier, spatial_to_linear_velocity, spatial_to_linear_velocity_multiplier,
-        spatial_vector_transform_multiplier,
     },
 };
 
@@ -323,6 +322,39 @@ struct VelocitySolve<'a> {
     settings: DefaultSettings<Float>,
     /// Whether to solve by [`cone_qp`] first -- see [`VelocitySolve::solve`]
     dense: bool,
+    /// What [`equality_null_space`] makes of `constraint_Js`, when `dense` is
+    /// going to want it. Held rather than taken in `solve_dense`, which runs
+    /// several times a step over the same rows.
+    free: Option<DMatrix<Float>>,
+}
+
+/// The velocities the equality rows `constraint_Js` leave free, as the columns
+/// of a matrix; none at all if there are no rows. A weld may well state the same
+/// thing twice, which is a direction missing from the null space rather than a
+/// singular system to factor.
+fn equality_null_space(
+    constraint_Js: &[DMatrix<Float>],
+    total_dof: usize,
+) -> Option<DMatrix<Float>> {
+    let equalities: Vec<Matrix1xX<Float>> = constraint_Js
+        .iter()
+        .flat_map(|J| J.row_iter().map(|row| row.into_owned()).collect::<Vec<_>>())
+        .collect();
+    if equalities.is_empty() {
+        return None;
+    }
+    let A = DMatrix::from_rows(&equalities);
+    let eigen = (A.transpose() * &A).symmetric_eigen();
+    let largest = eigen.eigenvalues.amax();
+    let columns: Vec<DVector<Float>> = (0..total_dof)
+        .filter(|&i| eigen.eigenvalues[i] <= NULL_SPACE_EIGENVALUE * largest)
+        .map(|i| eigen.eigenvectors.column(i).into_owned())
+        .collect();
+    Some(if columns.is_empty() {
+        DMatrix::zeros(total_dof, 0)
+    } else {
+        DMatrix::from_columns(&columns)
+    })
 }
 
 impl VelocitySolve<'_> {
@@ -420,9 +452,7 @@ impl VelocitySolve<'_> {
     /// The equality rows -- loop closures and welds -- are taken out first, by
     /// solving over the velocities they leave free: `v = N w`, with the columns
     /// of `N` spanning their null space. They all hold at zero, so that is all
-    /// of them, and it leaves a problem with nothing but cones in it. A weld
-    /// may well state the same thing twice, which is a direction missing from
-    /// the null space rather than a singular system to factor.
+    /// of them, and it leaves a problem with nothing but cones in it.
     fn solve_dense(
         &self,
         contact_rows: &[Matrix1xX<Float>],
@@ -437,31 +467,15 @@ impl VelocitySolve<'_> {
         }
 
         // The free directions, if anything is held
-        let equalities: Vec<Matrix1xX<Float>> = self
-            .constraint_Js
-            .iter()
-            .flat_map(|J| J.row_iter().map(|row| row.into_owned()).collect::<Vec<_>>())
-            .collect();
-        let free = if equalities.is_empty() {
-            None
-        } else {
-            let A = DMatrix::from_rows(&equalities);
-            let eigen = (A.transpose() * &A).symmetric_eigen();
-            let largest = eigen.eigenvalues.amax();
-            let columns: Vec<DVector<Float>> = (0..total_dof)
-                .filter(|&i| eigen.eigenvalues[i] <= NULL_SPACE_EIGENVALUE * largest)
-                .map(|i| eigen.eigenvectors.column(i).into_owned())
-                .collect();
-            if columns.is_empty() {
-                // Held still outright; no velocity to solve for
-                return None;
-            }
-            Some(DMatrix::from_columns(&columns))
-        };
+        let free = &self.free;
+        if free.as_ref().is_some_and(|N| N.ncols() == 0) {
+            // Held still outright; no velocity to solve for
+            return None;
+        }
         let width = free.as_ref().map_or(total_dof, |N| N.ncols());
         // A row over the velocities, as a row over what is solved for
         let over_free = |row: &Matrix1xX<Float>| -> Matrix1xX<Float> {
-            match &free {
+            match free {
                 Some(N) => row * N,
                 None => row.clone(),
             }
@@ -541,7 +555,7 @@ impl VelocitySolve<'_> {
             DMatrix::from_rows(&rows)
         };
         let q_full = -(self.M * self.v_free);
-        let (M, q) = match &free {
+        let (M, q) = match free {
             Some(N) => (N.transpose() * self.M * N, N.transpose() * q_full),
             None => (self.M.clone(), q_full),
         };
@@ -564,7 +578,7 @@ impl VelocitySolve<'_> {
         let solution = qp.solve(&tolerances);
         profile.mark(Phase::Solve);
         let solution = solution?;
-        let v = match &free {
+        let v = match free {
             Some(N) => N * solution.v,
             None => solution.v,
         };
@@ -1329,32 +1343,13 @@ impl Hybrid {
         for articulated in self.articulated.iter() {
             let dof = articulated.dof();
             for constraint in articulated.constraints.iter() {
-                // Compute jacobian to each constrained body's spatial velocity (expressed in world frame)
-                let i_body1 = articulated
-                    .bodies
-                    .iter()
-                    .position(|b| b.inertia.frame == constraint.body1_frame())
-                    .unwrap();
-                let i_body2 = articulated
-                    .bodies
-                    .iter()
-                    .position(|b| b.inertia.frame == constraint.body2_frame())
-                    .unwrap();
-                let H1 = articulated.total_jacobian_to_body(i_body1);
-                let H2 = articulated.total_jacobian_to_body(i_body2);
-
-                // Compute transform from world frame to constraint frame
-                let frame1_to_world = &articulated.bodies[i_body1].pose.to_isometry();
-                let constraint_to_frame1 = constraint.iso_to_body1();
-                let constraint_to_world = frame1_to_world * constraint_to_frame1;
-                let world_to_constraint = constraint_to_world.inverse();
-
-                let X = spatial_vector_transform_multiplier(&world_to_constraint);
-                // Transform matrix of spatial velocity to constraint velocity
-                let C = constraint.constraint_matrix();
-                let mut J = DMatrix::zeros(C.nrows(), total_dof);
-                J.view_mut((0, icol_arti), (C.nrows(), dof))
-                    .copy_from(&(C * X * (H1 - H2)));
+                let (rows, _) = articulated.closure_rows(constraint);
+                if rows.nrows() == 0 {
+                    continue;
+                }
+                let mut J = DMatrix::zeros(rows.nrows(), total_dof);
+                J.view_mut((0, icol_arti), (rows.nrows(), dof))
+                    .copy_from(&rows);
                 constraint_Js.push(J);
             }
 
@@ -1509,6 +1504,7 @@ impl Hybrid {
         }
 
         // Solve convex optimization to resolve contact
+        let dense = self.contact_model == ContactModel::TwoPass;
         let problem = VelocitySolve {
             M: &M,
             v_free: &v_free,
@@ -1525,7 +1521,12 @@ impl Hybrid {
             // interior point methods stopped at the same loose tolerance
             // part furthest -- a sphere struck square on by a cube's corner
             // drifted off its spin in one and not the other.
-            dense: self.contact_model == ContactModel::TwoPass,
+            dense,
+            free: if dense {
+                equality_null_space(&constraint_Js, total_dof)
+            } else {
+                None
+            },
         };
         let v_sol = match self.contact_model {
             ContactModel::Cone => {
@@ -1588,6 +1589,7 @@ impl Hybrid {
             let dof = articulated.dof();
             let v = v_sol.rows(i, dof).into_owned();
             articulated.integrate(v, dt);
+            articulated.correct_closure_drift();
             i += dof;
         }
 
@@ -1929,6 +1931,53 @@ mod hybrid_tests {
         let v = bar4.twist;
         let origin = vector![0., 0., 0.];
         assert_vec_close!(spatial_to_linear_velocity(&v, &origin), [0., 0., 0.], 1e-4);
+    }
+
+    /// Held at zero relative velocity alone, a pin carried round an arc by
+    /// straight steps walks off it, and at this large a step it would have come
+    /// visibly apart within the two seconds.
+    #[test]
+    fn parallel_bar_stays_closed() {
+        // Arrange
+        let mut state = build_parallel_bar();
+
+        // Act
+        let dt = 1e-2;
+        for _s in 0..200 {
+            state.step(dt, &vec![]);
+
+            // Assert - bar 4's end is pinned to bar 1's, a bar's length from
+            // bar 4's frame
+            let bars = &state.articulated[0].bodies;
+            let pin = bars[3].pose.to_isometry() * na::Point3::new(0., 0., 1.);
+            let gap = (pin.coords - bars[0].pose.translation).norm();
+            assert!(gap < 0.02, "the pin has come {gap} apart");
+        }
+    }
+
+    /// An axis a CAD export wrote to a few decimals leaves the rows that forbid
+    /// tilting a few times 1e-6 rather than zero. Those have nothing to forbid
+    /// on a planar loop, and counted as held they lock it solid.
+    #[test]
+    fn a_closure_tilted_by_rounding_does_not_lock() {
+        // Arrange
+        let mut state = build_parallel_bar();
+        state.set_contact_model(ContactModel::TwoPass);
+        match &mut state.articulated[0].constraints[0] {
+            crate::joint::constraint::Constraint::Revolute(closure) => {
+                closure.axis = na::UnitVector3::new_normalize(vector![3e-6, 1., 0.]);
+            }
+            _ => unreachable!(),
+        }
+
+        // Act
+        let dt = 1e-3;
+        for _s in 0..500 {
+            state.step(dt, &vec![]);
+        }
+
+        // Assert - it fell, as the planar loop it is
+        assert!(state.articulated[0].q().norm() > 0.1);
     }
 
     /// Dry friction should slow a joint down at exactly γ/I, then hold it at rest
