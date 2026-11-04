@@ -17,9 +17,13 @@ mod sphere_cuboid;
 pub use cuboid_cuboid::cuboid_cuboid_collide;
 pub use mesh_cuboid::mesh_cuboid_collide;
 pub use mesh_halfspace::mesh_halfspace_collide;
-pub use mesh_mesh::{mesh_mesh_collide, mesh_mesh_collide_within};
+pub use mesh_mesh::{
+    mesh_mesh_collide, mesh_mesh_collide_cached, mesh_mesh_collide_within, MeshPairCache,
+};
 pub use mesh_sphere::{mesh_point_collide, mesh_sphere_collide};
-pub use shared::{Aabb, Contact, CONTACT_TOLERANCE, HALFSPACE_CONTACT_TOLERANCE};
+pub use shared::{
+    Aabb, Contact, MeshFeatures, CONTACT_TOLERANCE, HALFSPACE_CONTACT_TOLERANCE, MESH_CONTACT_SLOP,
+};
 pub use sphere_cuboid::{cuboid_point_collide, sphere_cuboid_collide, sphere_cuboid_collide_local};
 
 #[cfg(test)]

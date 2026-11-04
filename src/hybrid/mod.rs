@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use clarabel::{
     algebra::{CscMatrix, MatrixMathMut},
     solver::{
@@ -15,10 +17,12 @@ use crate::{
         cloth::Cloth,
         collision::{
             cuboid_cuboid_collide, cuboid_point_collide, mesh_cuboid_collide,
-            mesh_halfspace_collide, mesh_mesh_collide_within, mesh_point_collide,
+            mesh_halfspace_collide, mesh_mesh_collide_cached, mesh_point_collide,
             mesh_sphere_collide,
-            sphere_cuboid_collide, Aabb, Contact, CONTACT_TOLERANCE,
+            sphere_cuboid_collide, Aabb, Contact, MeshPairCache, CONTACT_TOLERANCE,
+            MESH_CONTACT_SLOP,
         },
+        cone_qp::{Block, BlockCone, ConeQp, Tolerances},
         control::{ArticulatedController, NullArticulatedController},
         deformable::deformable_deformable_ccd,
         profile::{Phase, StepProfile},
@@ -41,6 +45,7 @@ pub mod articulated;
 pub mod builders;
 pub mod cloth;
 pub mod collision;
+pub mod cone_qp;
 pub mod control;
 pub mod deformable;
 pub mod experimental;
@@ -81,26 +86,33 @@ fn boxes_apart(box1: &Option<Aabb>, box2: &Option<Aabb>) -> bool {
     }
 }
 
-/// The narrowest band two meshes are ever searched across for contact. Wide
-/// enough that a contact closed in one step is still found, as touching, in
-/// the next, whatever rounding the solve leaves it with.
-const MESH_CONTACT_FLOOR: Float = 1e-4;
+/// The narrowest band two meshes are ever searched across for contact: four
+/// times the depth a contact between them comes to rest at,
+/// `MESH_CONTACT_SLOP`. Wide enough that a contact closed in one step is
+/// still found, as touching, in the next -- it has sunk to the slop, give or
+/// take what the solve rounds it to and what the push-out has yet to take
+/// back -- and no wider, since everything the two can close in a step is
+/// covered by the band's other half, the one sized from their speeds.
+///
+/// It was a tenth of a millimetre, which on two gears at rest was nearly
+/// every feature across the backlash between their teeth -- there to be
+/// tested sixty times a frame, and never a contact.
+const MESH_CONTACT_FLOOR: Float = 4. * MESH_CONTACT_SLOP;
 
 /// How many steps' worth of the two bodies' movement the band covers. The
 /// speeds it is sized from are the ones before the contact solve, which can
 /// speed a body up; two steps' worth leaves room for that.
 const MESH_CONTACT_STEPS: Float = 2.;
 
-/// The fastest any point of a body can be moving at `twist`, bounded over the
-/// body's collision box: the speed at the box's centre, and its spin times how
-/// far the box reaches from there. Unbounded for a body with no box to go by.
-fn reach_speed(twist: &SpatialVector, bounds: &Option<Aabb>) -> Float {
-    let Some(bounds) = bounds else {
+/// The fastest any point of a body can be moving at `twist`, bounded over a
+/// sphere around its colliders (see `Articulated::world_collision_sphere`):
+/// the speed at the sphere's centre, and its spin times the sphere's radius.
+/// Unbounded for a body with no sphere to go by.
+fn reach_speed(twist: &SpatialVector, sphere: &Option<(Vector3<Float>, Float)>) -> Float {
+    let Some((center, radius)) = sphere else {
         return Float::INFINITY;
     };
-    let center = (bounds.min + bounds.max) / 2.;
-    let reach = ((bounds.max - bounds.min) / 2.).norm();
-    spatial_to_linear_velocity(twist, &center).norm() + twist.angular.norm() * reach
+    spatial_to_linear_velocity(twist, center).norm() + twist.angular.norm() * radius
 }
 
 /// How far apart two bodies' meshes are searched for contact, from how fast
@@ -132,21 +144,31 @@ fn mesh_contact_band(speed1: Float, speed2: Float, dt: Float) -> Float {
 ///
 /// Two meshes look for contact within `mesh_tol` of each other -- see
 /// [`mesh_contact_band`] for how wide that is.
+///
+/// `caches` keeps what each pair of meshes found for the next step, under
+/// `bodies` -- the two bodies' places, as articulated and body index each --
+/// followed by the two visuals'.
 fn body_body_contacts(
     rigid: &Rigid,
     rigid2: &Rigid,
     scene_mu: Float,
     mesh_tol: Float,
+    caches: &mut HashMap<[usize; 6], MeshPairCache>,
+    bodies: [usize; 4],
 ) -> Vec<(Contact, Float)> {
     let mut contact_mu_list = vec![];
-    for (collider, iso_collider_to_body, _color, mu1, collidable) in rigid.visual.iter() {
+    for (k, (collider, iso_collider_to_body, _color, mu1, collidable)) in
+        rigid.visual.iter().enumerate()
+    {
         if !collidable {
             continue;
         }
         let iso = rigid.pose.to_isometry() * iso_collider_to_body;
         let collider_pos = iso.translation.vector;
 
-        for (collider2, iso_collider_to_body2, _color2, mu2, collidable2) in rigid2.visual.iter() {
+        for (l, (collider2, iso_collider_to_body2, _color2, mu2, collidable2)) in
+            rigid2.visual.iter().enumerate()
+        {
             if !collidable2 {
                 continue;
             }
@@ -178,7 +200,9 @@ fn body_body_contacts(
                         .collect()
                 }
                 (Visual::RigidMesh(mesh), Visual::RigidMesh(mesh2)) => {
-                    mesh_mesh_collide_within(mesh, &iso, mesh2, &iso2, mesh_tol)
+                    let [a, i, b, j] = bodies;
+                    let cache = caches.entry([a, i, b, j, k, l]).or_default();
+                    mesh_mesh_collide_cached(mesh, &iso, mesh2, &iso2, mesh_tol, Some(cache))
                         .into_iter()
                         .map(Contact::flipped)
                         .collect()
@@ -275,6 +299,20 @@ pub enum ContactModel {
 /// A slipping contact's s_k is the same thing in two dimensions: its slip is a
 /// vector in the tangent plane, so the bound is a second order cone, and c_k is
 /// already an impulse -- `mu * lambda_n` -- so it takes no dt.
+/// How much of its gap the velocity before any contact acts has to close in
+/// a step for a contact to be solved with from the start; one that closes less
+/// is left out until the answer says otherwise -- see
+/// `VelocitySolve::solve_screened`. Half is a guess, and only a guess: what
+/// makes the answer right is checking it against every row left out, and a
+/// guess that leaves out too much costs a second solve, nothing more.
+const SCREEN: Float = 0.5;
+
+/// How small an eigenvalue of `A^T A`, against its largest, marks a direction
+/// the equality rows `A` leave free -- see `VelocitySolve::solve_dense`. The
+/// rows a weld repeats are the same rows exactly, so what they leave is zero
+/// to rounding, a dozen orders of magnitude down.
+const NULL_SPACE_EIGENVALUE: Float = 1e-12;
+
 struct VelocitySolve<'a> {
     M: &'a DMatrix<Float>,
     v_free: &'a DVector<Float>,
@@ -283,6 +321,8 @@ struct VelocitySolve<'a> {
     friction_joints: &'a [(usize, Float)],
     dt: Float,
     settings: DefaultSettings<Float>,
+    /// Whether to solve by [`cone_qp`] first -- see [`VelocitySolve::solve`]
+    dense: bool,
 }
 
 impl VelocitySolve<'_> {
@@ -295,7 +335,245 @@ impl VelocitySolve<'_> {
     ///
     /// Returns the velocity, and the dual of the contact rows: the impulse each
     /// one carried, in the cone's own coordinates.
+    ///
+    /// Solved by the dense interior point method in [`cone_qp`] when
+    /// `dense` says to -- the same method as Clarabel's, stopped on the same
+    /// test at the same tolerances, written for problems of this size -- and
+    /// by Clarabel itself otherwise, or when that does not converge: a
+    /// problem with no solution, say, which only Clarabel can tell apart from
+    /// a hard one.
     fn solve(
+        &self,
+        contact_rows: &[Matrix1xX<Float>],
+        contact_offsets: &[Float],
+        contact_cones: Vec<SupportedConeT<Float>>,
+        slips: &[(&Matrix3xX<Float>, Float)],
+        profile: &mut StepProfile,
+    ) -> (DVector<Float>, Vec<Float>) {
+        if self.dense {
+            if let Some(solution) =
+                self.solve_dense(contact_rows, contact_offsets, &contact_cones, slips, profile)
+            {
+                return solution;
+            }
+        }
+        self.solve_clarabel(contact_rows, contact_offsets, contact_cones, slips, profile)
+    }
+
+    /// [`VelocitySolve::solve`] with non-negative contact rows `rows`, over
+    /// just the ones `held` marks -- and then over those it left out that the
+    /// answer turns out to break, as many times as it takes.
+    ///
+    /// Most of the contacts two meshes in mesh report at speed are reported
+    /// ahead of time: features within reach of each other, nowhere near to
+    /// closing the gap between them this step. A row like that is slack at
+    /// the optimum and carries nothing, so the optimum is the same without
+    /// it -- and the solve, whose every iteration is a pass over its rows,
+    /// is that much cheaper. Whether a row can be left out is a guess, made by
+    /// the caller from the velocity before any contact acts; it is checked
+    /// against the answer, and a row the answer breaks is put back and the
+    /// solve run again. A solution that keeps every row it was not asked to
+    /// keep is the solution of the whole problem, since it is optimal over a
+    /// larger set than the whole problem allows. The impulse a row left out
+    /// carries is zero, which is what the whole problem would have given it.
+    fn solve_screened(
+        &self,
+        rows: &[Matrix1xX<Float>],
+        offsets: &[Float],
+        held: &mut [bool],
+        slips: &[(&Matrix3xX<Float>, Float)],
+        profile: &mut StepProfile,
+    ) -> (DVector<Float>, Vec<Float>) {
+        loop {
+            let index: Vec<usize> = (0..rows.len()).filter(|&i| held[i]).collect();
+            let kept_rows: Vec<Matrix1xX<Float>> = index.iter().map(|&i| rows[i].clone()).collect();
+            let kept_offsets: Vec<Float> = index.iter().map(|&i| offsets[i]).collect();
+            let cones = match index.len() {
+                0 => vec![],
+                n => vec![NonnegativeConeT(n)],
+            };
+            let (v, kept_lambda) = self.solve(&kept_rows, &kept_offsets, cones, slips, profile);
+
+            // Put back every row left out that the answer closes faster than
+            // its gap allows, to within what the solve holds the rest to
+            let mut broken = false;
+            for i in 0..rows.len() {
+                let slack = self.settings.tol_feas * (1. + offsets[i].abs());
+                if !held[i] && (&rows[i] * &v)[0] > offsets[i] + slack {
+                    held[i] = true;
+                    broken = true;
+                }
+            }
+            if !broken {
+                let mut lambda = vec![0.; rows.len()];
+                for (k, &i) in index.iter().enumerate() {
+                    lambda[i] = kept_lambda[k];
+                }
+                return (v, lambda);
+            }
+        }
+    }
+
+    /// [`VelocitySolve::solve`] by [`cone_qp`], or `None` if it does not
+    /// converge.
+    ///
+    /// The equality rows -- loop closures and welds -- are taken out first, by
+    /// solving over the velocities they leave free: `v = N w`, with the columns
+    /// of `N` spanning their null space. They all hold at zero, so that is all
+    /// of them, and it leaves a problem with nothing but cones in it. A weld
+    /// may well state the same thing twice, which is a direction missing from
+    /// the null space rather than a singular system to factor.
+    fn solve_dense(
+        &self,
+        contact_rows: &[Matrix1xX<Float>],
+        contact_offsets: &[Float],
+        contact_cones: &[SupportedConeT<Float>],
+        slips: &[(&Matrix3xX<Float>, Float)],
+        profile: &mut StepProfile,
+    ) -> Option<(DVector<Float>, Vec<Float>)> {
+        let total_dof = self.M.nrows();
+        if total_dof == 0 {
+            return None;
+        }
+
+        // The free directions, if anything is held
+        let equalities: Vec<Matrix1xX<Float>> = self
+            .constraint_Js
+            .iter()
+            .flat_map(|J| J.row_iter().map(|row| row.into_owned()).collect::<Vec<_>>())
+            .collect();
+        let free = if equalities.is_empty() {
+            None
+        } else {
+            let A = DMatrix::from_rows(&equalities);
+            let eigen = (A.transpose() * &A).symmetric_eigen();
+            let largest = eigen.eigenvalues.amax();
+            let columns: Vec<DVector<Float>> = (0..total_dof)
+                .filter(|&i| eigen.eigenvalues[i] <= NULL_SPACE_EIGENVALUE * largest)
+                .map(|i| eigen.eigenvectors.column(i).into_owned())
+                .collect();
+            if columns.is_empty() {
+                // Held still outright; no velocity to solve for
+                return None;
+            }
+            Some(DMatrix::from_columns(&columns))
+        };
+        let width = free.as_ref().map_or(total_dof, |N| N.ncols());
+        // A row over the velocities, as a row over what is solved for
+        let over_free = |row: &Matrix1xX<Float>| -> Matrix1xX<Float> {
+            match &free {
+                Some(N) => row * N,
+                None => row.clone(),
+            }
+        };
+
+        let mut rows: Vec<Matrix1xX<Float>> = vec![];
+        let mut h: Vec<Float> = vec![];
+        let mut local_coef: Vec<Float> = vec![];
+        let mut local_cost: Vec<Float> = vec![];
+        let mut blocks: Vec<Block> = vec![];
+        let mut push_block = |cone, len, local| {
+            let start = blocks.last().map_or(0, |b: &Block| b.start + b.len);
+            blocks.push(Block {
+                cone,
+                start,
+                len,
+                local,
+            });
+        };
+
+        // The contact rows, in whichever cones they came in
+        for (row, offset) in contact_rows.iter().zip(contact_offsets.iter()) {
+            rows.push(over_free(row));
+            h.push(*offset);
+            local_coef.push(0.);
+        }
+        for cone in contact_cones.iter() {
+            match cone {
+                NonnegativeConeT(len) => {
+                    for _ in 0..*len {
+                        push_block(BlockCone::Nonnegative, 1, None);
+                    }
+                }
+                SecondOrderConeT(len) => push_block(BlockCone::SecondOrder, *len, None),
+                _ => return None,
+            }
+        }
+
+        // Range limits reached, each held to not close any further
+        for row in self.vel_constraint_Js.iter() {
+            rows.push(over_free(row));
+            h.push(0.);
+            local_coef.push(0.);
+            push_block(BlockCone::Nonnegative, 1, None);
+        }
+
+        // |v_j| <= t_j for each joint with dry friction, at dt * friction per
+        // unit of t_j
+        for (icol_v, friction) in self.friction_joints.iter() {
+            let mut along = Matrix1xX::zeros(total_dof);
+            along[*icol_v] = 1.;
+            let along = over_free(&along);
+            rows.push(along.clone());
+            rows.push(-along);
+            h.extend([0., 0.]);
+            local_coef.extend([-1., -1.]);
+            push_block(BlockCone::Nonnegative, 2, Some(local_cost.len()));
+            local_cost.push(friction * self.dt);
+        }
+
+        // (s_k, T_k v) in the second order cone for each slipping contact, at
+        // its cap per unit of s_k
+        for (contact_J, cap) in slips.iter() {
+            rows.push(Matrix1xX::zeros(width));
+            for k in 1..3 {
+                rows.push(over_free(&-contact_J.row(k).into_owned()));
+            }
+            h.extend([0., 0., 0.]);
+            local_coef.extend([-1., 0., 0.]);
+            push_block(BlockCone::SecondOrder, 3, Some(local_cost.len()));
+            local_cost.push(*cap);
+        }
+
+        let G = if rows.is_empty() {
+            DMatrix::zeros(0, width)
+        } else {
+            DMatrix::from_rows(&rows)
+        };
+        let q_full = -(self.M * self.v_free);
+        let (M, q) = match &free {
+            Some(N) => (N.transpose() * self.M * N, N.transpose() * q_full),
+            None => (self.M.clone(), q_full),
+        };
+        let qp = ConeQp {
+            M: &M,
+            q: &q,
+            local_cost: &local_cost,
+            G: &G,
+            local_coef: &local_coef,
+            h: &h,
+            blocks: &blocks,
+        };
+        let tolerances = Tolerances {
+            gap_abs: self.settings.tol_gap_abs,
+            gap_rel: self.settings.tol_gap_rel,
+            feas: self.settings.tol_feas,
+        };
+        profile.mark(Phase::Assemble);
+
+        let solution = qp.solve(&tolerances);
+        profile.mark(Phase::Solve);
+        let solution = solution?;
+        let v = match &free {
+            Some(N) => N * solution.v,
+            None => solution.v,
+        };
+        let contact_dof = contact_rows.len();
+        Some((v, solution.z[..contact_dof].to_vec()))
+    }
+
+    /// [`VelocitySolve::solve`] by Clarabel
+    fn solve_clarabel(
         &self,
         contact_rows: &[Matrix1xX<Float>],
         contact_offsets: &[Float],
@@ -420,6 +698,13 @@ pub struct Hybrid {
     friction_mu: Float,
     contact_model: ContactModel,
 
+    /// What each pair of meshes found near each other on the last step, for
+    /// the next to start from -- see `mesh_mesh_collide_cached`. Keyed by the
+    /// two bodies, as articulated and body index each, and the two visuals on
+    /// them; an entry left over from a robot that has since gone holds the
+    /// features it was found for, and is walked afresh rather than believed.
+    mesh_pair_caches: HashMap<[usize; 6], MeshPairCache>,
+
     solver: DefaultSolver,
 
     /// What each phase of `step` is costing. Always accumulating; read and
@@ -454,6 +739,7 @@ impl Hybrid {
             gravity_enabled: true,
             friction_mu: 1.0,
             contact_model: ContactModel::Cone,
+            mesh_pair_caches: HashMap::new(),
             solver,
             profile: StepProfile::new(),
             time: 0.,
@@ -708,19 +994,17 @@ impl Hybrid {
             .collect();
         // And how fast any point of it can be moving, now or once this step's
         // forces have acted, for how wide a band to search its meshes across
-        let body_speeds: Vec<Vec<Float>> = izip!(
-            self.articulated.iter(),
-            v_articulated.iter(),
-            body_boxes.iter()
-        )
-        .map(|(a, v, boxes)| {
-            izip!(a.body_twists(), a.body_twists_at(v), boxes.iter())
-                .map(|(now, free, bounds)| {
-                    reach_speed(&now, bounds).max(reach_speed(&free, bounds))
-                })
-                .collect()
-        })
-        .collect();
+        let body_speeds: Vec<Vec<Float>> = izip!(self.articulated.iter(), v_articulated.iter())
+            .map(|(a, v)| {
+                izip!(a.body_twists(), a.body_twists_at(v))
+                    .enumerate()
+                    .map(|(body, (now, free))| {
+                        let sphere = a.world_collision_sphere(body);
+                        reach_speed(&now, &sphere).max(reach_speed(&free, &sphere))
+                    })
+                    .collect()
+            })
+            .collect();
 
         // articulated - articulated collision detection
         let mut icol_arti = offset_articulated;
@@ -744,7 +1028,14 @@ impl Hybrid {
                             body_speeds[i_articulated2][i_joint2],
                             dt,
                         );
-                        let contact_mu_list = body_body_contacts(rigid, rigid2, mu, band);
+                        let contact_mu_list = body_body_contacts(
+                            rigid,
+                            rigid2,
+                            mu,
+                            band,
+                            &mut self.mesh_pair_caches,
+                            [i_articulated, i_joint, i_articulated2, i_joint2],
+                        );
                         if contact_mu_list.is_empty() {
                             continue;
                         }
@@ -786,8 +1077,14 @@ impl Hybrid {
                 }
                 let speeds = &body_speeds[i_articulated];
                 let band = mesh_contact_band(speeds[i], speeds[j], dt);
-                let contact_mu_list =
-                    body_body_contacts(&articulated.bodies[i], &articulated.bodies[j], mu, band);
+                let contact_mu_list = body_body_contacts(
+                    &articulated.bodies[i],
+                    &articulated.bodies[j],
+                    mu,
+                    band,
+                    &mut self.mesh_pair_caches,
+                    [i_articulated, i, i_articulated, j],
+                );
                 if contact_mu_list.is_empty() {
                     continue;
                 }
@@ -1220,6 +1517,15 @@ impl Hybrid {
             friction_joints: &friction_joints,
             dt,
             settings: self.solver.settings().clone(),
+            // What the dense solve has been held to Clarabel on is the two
+            // passes, which pose only non-negative rows and slipping
+            // contacts' cones. The single friction cone is left to Clarabel,
+            // as every scene posing it was tuned on: its contacts sit on the
+            // edge of their cones whenever they slide, which is where two
+            // interior point methods stopped at the same loose tolerance
+            // part furthest -- a sphere struck square on by a cube's corner
+            // drifted off its spin in one and not the other.
+            dense: self.contact_model == ContactModel::TwoPass,
         };
         let v_sol = match self.contact_model {
             ContactModel::Cone => {
@@ -1236,21 +1542,33 @@ impl Hybrid {
                 problem.solve(&rows, &offsets, cones, &[], &mut self.profile).0
             }
             ContactModel::TwoPass => {
-                // Pass 1: no penetration and nothing else, for the normal
-                // impulse each contact carries when friction has no say
                 let rows: Vec<Matrix1xX<Float>> =
                     contact_Js.iter().map(|(J, _, _)| -J.row(0)).collect();
                 let offsets: Vec<Float> = contact_Js.iter().map(|(_, _, gap)| gap / dt).collect();
-                let cones = || match contact_Js.len() {
-                    0 => vec![],
-                    n => vec![NonnegativeConeT(n)],
-                };
+                // The contacts worth solving with: see `solve_screened`
+                let mut held: Vec<bool> = izip!(rows.iter(), offsets.iter())
+                    .map(|(row, offset)| *offset <= 0. || (row * &v_free)[0] > SCREEN * offset)
+                    .collect();
+
+                // Pass 1: no penetration and nothing else, for the normal
+                // impulse each contact carries when friction has no say
                 let (v, lambda_n) =
-                    problem.solve(&rows, &offsets, cones(), &[], &mut self.profile);
+                    problem.solve_screened(&rows, &offsets, &mut held, &[], &mut self.profile);
 
                 // Pass 2: the same, with each contact charged for slipping
-                // at the most friction that impulse allows
+                // at the most friction that impulse allows.
+                //
+                // A contact that carried nothing has nothing to charge, and
+                // nothing is what an impulse below the solve's own tolerance
+                // is: an interior point method never sets a dual to zero, so
+                // every contact merely within reach -- a gear tooth that has
+                // yet to touch -- comes back carrying a few times 1e-14.
+                // Charging it that for slipping is a cone a dozen orders of
+                // magnitude smaller than the rest, which is no friction at
+                // all and a hard problem to solve.
+                let negligible = problem.settings.tol_feas;
                 let slips: Vec<(&Matrix3xX<Float>, Float)> = izip!(contact_Js.iter(), lambda_n)
+                    .filter(|(_, lambda_n)| *lambda_n > negligible)
                     .map(|((J, mu, _), lambda_n)| (J, mu * lambda_n))
                     .filter(|(_, cap)| *cap > 0.)
                     .collect();
@@ -1258,7 +1576,7 @@ impl Hybrid {
                     v
                 } else {
                     problem
-                        .solve(&rows, &offsets, cones(), &slips, &mut self.profile)
+                        .solve_screened(&rows, &offsets, &mut held, &slips, &mut self.profile)
                         .0
                 }
             }

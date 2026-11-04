@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::OnceLock};
 
 use na::{vector, Vector3};
 
-use crate::{collision::bvh::Bvh, types::Float};
+use crate::{collision::bvh::Bvh, hybrid::collision::MeshFeatures, types::Float};
 
 /// A run of faces an OBJ assigned one material to with `usemtl`.
 ///
@@ -65,6 +65,11 @@ pub struct RigidMesh {
     ///
     /// Kept in sync with the vertices by `recompute_aabb`.
     pub canonical: Vec<usize>,
+
+    /// What the mesh-mesh contact path tests of this mesh, built the first
+    /// time it is asked for -- see [`RigidMesh::contact_features`]. Cleared by
+    /// `recompute_aabb`, like everything else derived from the vertices.
+    pub features: OnceLock<MeshFeatures>,
 }
 
 /// Close the group being read: it runs from where it started to the face the
@@ -99,6 +104,41 @@ fn next_token(bytes: &[u8], p: &mut usize) -> Option<(usize, usize)> {
 }
 
 impl RigidMesh {
+    /// The mesh of these triangles, drawn in one colour
+    pub fn new(vertices: Vec<Vector3<Float>>, faces: Vec<[usize; 3]>) -> Self {
+        Self::with_groups(vertices, faces, vec![])
+    }
+
+    /// The mesh of these triangles, drawn a group at a time -- see [`MeshGroup`]
+    pub fn with_groups(
+        vertices: Vec<Vector3<Float>>,
+        faces: Vec<[usize; 3]>,
+        groups: Vec<MeshGroup>,
+    ) -> Self {
+        let mut mesh = Self {
+            vertices,
+            faces,
+            groups,
+            aabb_min: Vector3::zeros(),
+            aabb_max: Vector3::zeros(),
+            bvh: Bvh::default(),
+            canonical: vec![],
+            features: OnceLock::new(),
+        };
+        mesh.recompute_aabb();
+        mesh
+    }
+
+    /// The corners, edges and face normals the mesh-mesh contact path tests,
+    /// each indexed in the mesh's own frame.
+    ///
+    /// Built on first use rather than with the mesh, since most meshes never
+    /// meet another: a CAD robot's chassis is hundreds of meshes and millions
+    /// of faces, and only ever touches the ground.
+    pub fn contact_features(&self) -> &MeshFeatures {
+        self.features.get_or_init(|| MeshFeatures::of(self))
+    }
+
     pub fn new_from_obj(content: &str) -> Self {
         let bytes = content.as_bytes();
         let n = bytes.len();
@@ -209,17 +249,7 @@ impl RigidMesh {
         // anything, and an empty group would be an empty draw call.
         groups.retain(|group| group.count > 0);
 
-        let mut mesh = Self {
-            vertices,
-            faces,
-            groups,
-            aabb_min: Vector3::zeros(),
-            aabb_max: Vector3::zeros(),
-            bvh: Bvh::default(),
-            canonical: vec![],
-        };
-        mesh.recompute_aabb();
-        mesh
+        Self::with_groups(vertices, faces, groups)
     }
 
     /// The material groups as the renderer needs them: a gap-free cover of
@@ -265,6 +295,7 @@ impl RigidMesh {
         self.aabb_min = min;
         self.aabb_max = max;
         self.bvh = Bvh::build(&self.vertices, &self.faces);
+        self.features = OnceLock::new();
 
         // See `canonical`: the first vertex at each position stands for all of
         // them, so that an edge two faces carry is named the same way by both

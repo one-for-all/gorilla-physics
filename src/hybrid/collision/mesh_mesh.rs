@@ -1,14 +1,13 @@
 //! Contacts between two meshes.
 
-use na::{Isometry3, UnitVector3, Vector3};
+use na::{Isometry3, Point3, UnitVector3, Vector3};
 
 use crate::{
-    collision::bvh::Bvh,
+    collision::bvh::{faces, faces_normal, Bvh},
     hybrid::{
         collision::shared::{
-            candidate_faces, candidate_vertices, distinct_edges, edge_edge_contact,
-            point_triangle_contact, push_welded, support_polygon, Aabb, CandidateFace, Contact,
-            DeepContact, MeshEdge, CONTACT_TOLERANCE, SUPPORT_DIRECTIONS,
+            edge_edge_contact, point_triangle_contact, push_welded, support_polygon, Aabb,
+            Contact, DeepContact, MeshEdge, CONTACT_TOLERANCE, SUPPORT_DIRECTIONS,
         },
         visual::rigid_mesh::RigidMesh,
     },
@@ -29,9 +28,9 @@ const NORMAL_CLUSTER_COSINE: Float = 0.99;
 /// mesh 2
 ///
 /// `iso1` and `iso2` take each mesh from its own frame to world. Everything runs
-/// in mesh 1's frame: only the handful of mesh 2's faces that come near mesh 1
-/// are brought into it, rather than transforming (and re-BVH-ing) either mesh,
-/// the same way `mesh_halfspace_collide` moves the plane instead of the mesh.
+/// in mesh 1's frame: only the features of mesh 2 that come near mesh 1 are
+/// brought into it, rather than transforming (and re-BVH-ing) either mesh, the
+/// same way `mesh_halfspace_collide` moves the plane instead of the mesh.
 ///
 /// Three kinds of contact are found, none of which covers another: a vertex of
 /// mesh 2 resting on a face of mesh 1, a vertex of mesh 1 resting on a face of
@@ -72,6 +71,15 @@ pub fn mesh_mesh_collide(
 /// decides what is caught in time, not where the two come to rest; a caller
 /// that knows how little the two can close in a step can search a narrower
 /// one, and the cost falls steeply with it on a finely faceted mesh.
+///
+/// Each kind of contact is a walk of one mesh's BVH against the other's -- its
+/// faces against the other's corners, its corners against the other's faces,
+/// its edges against the other's edges, every one of them built once per mesh
+/// (see [`RigidMesh::contact_features`]) -- so what a call costs follows the
+/// features that are actually near each other. The pairs each walk turns up
+/// are taken in order of the features' own numbering rather than the order the
+/// trees happen to give them in, so that which of two coincident contacts the
+/// weld keeps does not depend on how either tree was split.
 pub fn mesh_mesh_collide_within(
     mesh1: &RigidMesh,
     iso1: &Isometry3<Float>,
@@ -79,39 +87,229 @@ pub fn mesh_mesh_collide_within(
     iso2: &Isometry3<Float>,
     tol: Float,
 ) -> Vec<Contact> {
+    mesh_mesh_collide_cached(mesh1, iso1, mesh2, iso2, tol, None)
+}
+
+/// What a walk between two meshes turned up near each other, kept for the
+/// next call between the same two to start from -- see
+/// [`mesh_mesh_collide_cached`].
+#[derive(Clone, Debug, Default)]
+pub struct MeshPairCache {
+    /// Whose features these are: `MeshFeatures::id`, mesh 1's then mesh 2's
+    ids: (u64, u64),
+    /// Mesh 2 in mesh 1's frame when they were found; `None` until they are
+    relative: Option<Isometry3<Float>>,
+    /// How far apart they were looked for
+    reach: Float,
+    /// Whether the walk looked further than it was asked, and kept the pairs
+    /// that do not face as well as those that do, to be used again; one that
+    /// did not holds only for the pose it was walked in
+    kept: bool,
+    /// How many calls since the walk
+    calls: usize,
+    /// The pairs each walk turned up, in order
+    face_corner: Vec<(usize, usize)>,
+    corner_face: Vec<(usize, usize)>,
+    edge_edge: Vec<(usize, usize)>,
+}
+
+/// How much further than asked a walk kept for reuse looks, as a share of
+/// what was asked: the room the two have to move before it is walked again.
+const CACHE_MARGIN: Float = 1.;
+
+/// A ball around every point lying both within `r1` of `c1` and within `r2`
+/// of `c2` -- the lens two balls overlap in -- or `None` if they do not
+///
+/// Cut by the plane the two spheres meet in, the lens is a cap of each ball,
+/// and while neither cap is more than half its ball both fit in the ball
+/// around the circle they meet in. Otherwise the smaller ball holds it.
+fn lens(c1: &Vector3<Float>, r1: Float, c2: &Vector3<Float>, r2: Float) -> Option<(Vector3<Float>, Float)> {
+    let d = (c2 - c1).norm();
+    if d >= r1 + r2 {
+        return None;
+    }
+    let smaller = if r1 <= r2 { (*c1, r1) } else { (*c2, r2) };
+    if d <= (r1 - r2).abs() {
+        return Some(smaller);
+    }
+    // From c1 to the plane the spheres meet in, along the line to c2
+    let a = (d * d + r1 * r1 - r2 * r2) / (2. * d);
+    if a < 0. || a > d {
+        return Some(smaller);
+    }
+    Some((c1 + (c2 - c1) * (a / d), (r1 * r1 - a * a).max(0.).sqrt()))
+}
+
+impl MeshPairCache {
+    /// How far any point of mesh 2 that is now within `tol` of mesh 1 can
+    /// have moved, in mesh 1's frame, since the walk kept here -- `None` if
+    /// there is none, or it was of other features
+    ///
+    /// Such a point is now within mesh 1's sphere grown by `tol`, and within
+    /// mesh 2's, so within the lens the two overlap in (see [`lens`]). Two
+    /// gears in mesh overlap in a lens a fraction of either across, around
+    /// where their pitch circles touch -- which is very nearly where the one
+    /// rolls on the other, and so very nearly still. The chord the turn since
+    /// sweeps across that lens, and how far its centre has moved, bound it.
+    fn moved_since(
+        &self,
+        ids: (u64, u64),
+        now: &Isometry3<Float>,
+        spheres: [(&Vector3<Float>, Float); 2],
+        tol: Float,
+    ) -> Option<Float> {
+        let then = self.relative?;
+        if self.ids != ids {
+            return None;
+        }
+        let [(c1, r1), (c2, r2)] = spheres;
+        let Some((center, radius)) = lens(c1, r1 + tol, &(now * Point3::from(*c2)).coords, r2) else {
+            // Nothing of mesh 2 can be within reach of mesh 1 at all
+            return Some(0.);
+        };
+        // Where a point of mesh 2 now at `center` was then
+        let back = then * now.inverse();
+        let turn = back.rotation.angle();
+        let center_moved = ((back * Point3::from(center)).coords - center).norm();
+        Some(2. * (turn / 2.).sin() * radius + center_moved)
+    }
+}
+
+/// [`mesh_mesh_collide_within`], starting from what the last call between the
+/// same two meshes found, in `cache`, when that still holds -- and leaving
+/// what this one found there for the next.
+///
+/// Walking both trees costs a step more than anything else between two gears
+/// in mesh, and from one step to the next it turns up nearly the same pairs.
+/// So a walk kept for reuse looks further than asked -- `CACHE_MARGIN` times
+/// as far again -- and keeps every pair it finds, facing or not, since the
+/// two may turn until they do; the next calls use its pairs instead of
+/// walking again, for as long as nothing of mesh 2 can have moved into reach
+/// from outside what it looked across (see [`MeshPairCache::moved_since`]).
+/// Two at rest walk once. Two turning so fast that a kept walk would not
+/// outlast the next step are walked across `tol` alone, every step, as if
+/// nothing were kept.
+///
+/// The contacts are the same either way: the pairs kept are a superset of
+/// those a walk at `tol` would turn up, each is held to the same tests --
+/// whether it faces among them -- and they are taken in the same order.
+pub fn mesh_mesh_collide_cached(
+    mesh1: &RigidMesh,
+    iso1: &Isometry3<Float>,
+    mesh2: &RigidMesh,
+    iso2: &Isometry3<Float>,
+    tol: Float,
+    cache: Option<&mut MeshPairCache>,
+) -> Vec<Contact> {
     // Mesh 2's frame to mesh 1's, which is the frame the rest of this works in
     let mesh2_to_1 = iso1.inverse() * iso2;
 
-    // Early-out: contact requires the two AABBs, inflated by tol, to overlap.
-    // What they overlap in is also the only region worth looking at, since every
-    // contact point is within tol of both surfaces.
+    // Early-out: contact requires the two boxes, one grown by tol, to overlap.
+    // Asked before anything else, so that a pair of meshes that never come
+    // near each other never has its features built.
     let aabb1 = Aabb::of_mesh(mesh1).inflated(tol);
-    let aabb2 = Aabb::of_mesh(mesh2).transformed(&mesh2_to_1).inflated(tol);
-    let Some(shared) = aabb1.intersection(&aabb2) else {
-        return vec![];
-    };
-
-    // Only the faces reaching into that region can be in contact. Mesh 2's BVH
-    // is in mesh 2's frame, so the region goes there to ask.
-    let i_faces1 = mesh1.bvh.collect_overlapping(&shared.min, &shared.max);
-    if i_faces1.is_empty() {
-        return vec![];
-    }
-    let in_2 = shared.transformed(&mesh2_to_1.inverse());
-    let i_faces2 = mesh2.bvh.collect_overlapping(&in_2.min, &in_2.max);
-    if i_faces2.is_empty() {
+    let aabb2 = Aabb::of_mesh(mesh2).transformed(&mesh2_to_1);
+    if !aabb1.overlaps(&aabb2) {
         return vec![];
     }
 
-    let faces1 = candidate_faces(mesh1, &i_faces1, None);
-    let faces2 = candidate_faces(mesh2, &i_faces2, Some(&mesh2_to_1));
+    let features1 = mesh1.contact_features();
+    let features2 = mesh2.contact_features();
+    let ids = (features1.id, features2.id);
+    let spheres = [
+        (&features1.center, features1.radius),
+        (&features2.center, features2.radius),
+    ];
+    let mut uncached = MeshPairCache::default();
+    let keeping = cache.is_some();
+    let cache = cache.unwrap_or(&mut uncached);
 
+    let moved = cache.moved_since(ids, &mesh2_to_1, spheres, tol);
+    let holds = cache.kept && moved.is_some_and(|moved| tol + moved <= cache.reach);
+    if holds {
+        cache.calls += 1;
+    } else {
+        // Whether a walk kept now would outlast the next step, going by how
+        // far the two moved a call on average since the last one
+        let margin = CACHE_MARGIN * tol;
+        let lasts = moved.is_none_or(|moved| 2. * moved / (cache.calls + 1) as Float <= margin);
+        let kept = keeping && lasts;
+        cache.ids = ids;
+        cache.relative = Some(mesh2_to_1);
+        cache.reach = if kept { tol + margin } else { tol };
+        cache.kept = kept;
+        cache.calls = 0;
+        let reach = cache.reach;
+        let walk = |mine: &Bvh, theirs: &Bvh, pairs: &mut Vec<(usize, usize)>, swap: bool| {
+            pairs.clear();
+            let mut found = |a, b| pairs.push(if swap { (b, a) } else { (a, b) });
+            if kept {
+                mine.visit_all_near_pairs(theirs, &mesh2_to_1, reach, &mut found);
+            } else {
+                mine.visit_near_pairs(theirs, &mesh2_to_1, reach, &mut found);
+            }
+            pairs.sort_unstable();
+            pairs.dedup();
+        };
+        // A corner of mesh 2 over a face of mesh 1; a corner of mesh 1 over a
+        // face of mesh 2, kept face first like the other; an edge of one
+        // crossing an edge of the other
+        walk(&features1.face_bvh, &features2.corner_bvh, &mut cache.face_corner, false);
+        walk(&features1.corner_bvh, &features2.face_bvh, &mut cache.corner_face, true);
+        walk(&features1.edge_bvh, &features2.edge_bvh, &mut cache.edge_edge, false);
+    }
+
+    let tol_sq = tol * tol;
+    let rotation = mesh2_to_1.rotation.to_rotation_matrix();
+    let into_1 = |point: &Vector3<Float>| (mesh2_to_1 * Point3::from(*point)).coords;
     let mut contacts = vec![];
-    // A face of mesh 1 faces out of mesh 1, i.e. from mesh 1 towards mesh 2
-    vertex_face_contacts(&faces2, &faces1, 1., tol, &mut contacts);
-    // A face of mesh 2 faces the other way, so its normal is flipped
-    vertex_face_contacts(&faces1, &faces2, -1., tol, &mut contacts);
-    edge_edge_contacts(&faces1, &faces2, tol, &mut contacts);
+
+    // A corner of mesh 2 over a face of mesh 1, whose outward normal already
+    // runs from mesh 1 towards mesh 2
+    for &(i_face, i_corner) in cache.face_corner.iter() {
+        let Some(normal) = features1.face_normals[i_face] else {
+            continue;
+        };
+        if !faces_normal(&features2.corner_facing[i_corner], &(rotation.inverse() * normal)) {
+            continue;
+        }
+        let point = into_1(&mesh2.vertices[features2.corners[i_corner]]);
+        let face = mesh1.faces[i_face].map(|i| mesh1.vertices[i]);
+        if let Some(found) = vertex_face_contact(&point, &face, &normal, 1., tol_sq) {
+            push_welded(&mut contacts, found);
+        }
+    }
+
+    // A corner of mesh 1 over a face of mesh 2, whose normal runs the other way
+    for &(i_face, i_corner) in cache.corner_face.iter() {
+        let Some(normal) = features2.face_normals[i_face] else {
+            continue;
+        };
+        let normal = rotation * normal;
+        if !faces_normal(&features1.corner_facing[i_corner], &normal) {
+            continue;
+        }
+        let point = mesh1.vertices[features1.corners[i_corner]];
+        let face = mesh2.faces[i_face].map(|i| into_1(&mesh2.vertices[i]));
+        if let Some(found) = vertex_face_contact(&point, &face, &normal, -1., tol_sq) {
+            push_welded(&mut contacts, found);
+        }
+    }
+
+    // An edge of one crossing an edge of the other
+    for &(i_edge1, i_edge2) in cache.edge_edge.iter() {
+        if !faces(&features1.edge_facing[i_edge1], &features2.edge_facing[i_edge2], &rotation) {
+            continue;
+        }
+        let edge1 = features1.edges[i_edge1].placed(mesh1, None);
+        let edge2 = features2.edges[i_edge2].placed(mesh2, Some(&mesh2_to_1));
+        let [a, b] = &edge1.ends;
+        let [c, d] = &edge2.ends;
+        let Some(found) = edge_edge_contact((a, b), &edge1.outward, (c, d), tol_sq) else {
+            continue;
+        };
+        push_welded(&mut contacts, judged_through(found, &edge1, &edge2));
+    }
 
     // Back out to world frame
     reduce_to_support_polygons(contacts)
@@ -120,76 +318,26 @@ pub fn mesh_mesh_collide_within(
         .collect()
 }
 
-/// The contacts of the corners of `faces` against `against`, i.e. the vertices
-/// lying over one of those faces and within `tol` of it, each with that face's
-/// normal
+/// The contact of a vertex with a face, if it lies over the face and within
+/// `tol` of it: at the vertex, along the face's outward normal turned by
+/// `sign`, as deep as the vertex is below the face
 ///
-/// `sign` is +1 when the outward normals of `against` already point the way the
-/// reported normal should, and -1 when they point back the other way.
-fn vertex_face_contacts(
-    faces: &[CandidateFace],
-    against: &[CandidateFace],
+/// `sign` is +1 when the face's outward normal already points the way the
+/// reported normal should -- from mesh 1 to mesh 2 -- and -1 when it points
+/// back the other way. How deep the vertex is does not depend on it: below
+/// the face is inside that face's mesh either way.
+fn vertex_face_contact(
+    point: &Vector3<Float>,
+    face: &[Vector3<Float>; 3],
+    normal: &Vector3<Float>,
     sign: Float,
-    tol: Float,
-    contacts: &mut Vec<DeepContact>,
-) {
-    let vertices = candidate_vertices(faces);
-    let tol_sq = tol * tol;
-    let near = NearIndex::of_points(&vertices);
-
-    for face in against.iter() {
-        let normal = UnitVector3::new_normalize(sign * face.normal);
-        let [a, b, c] = &face.points;
-        let reach = Aabb::new(a.inf(b).inf(c), a.sup(b).sup(c)).inflated(tol);
-
-        for point in near.within(&reach).map(|i| &vertices[i]) {
-            let Some((_closest, offset)) = point_triangle_contact(point, &face.points, tol_sq)
-            else {
-                continue;
-            };
-
-            // `normal` is the face's own outward normal turned by `sign`, so
-            // turning the offset back by `sign` measures it against the face
-            // itself: a vertex below the face is one inside the other mesh
-            push_welded(
-                contacts,
-                DeepContact {
-                    contact: Contact::new(*point, normal),
-                    depth: -sign * offset.dot(&normal),
-                },
-            );
-        }
-    }
-}
-
-/// The contacts of the first mesh's edges against the second's, i.e. the pairs
-/// of edges crossing within `tol` of each other, contacting halfway across the
-/// gap -- or the overlap -- between them, along their common perpendicular
-///
-/// The normal points out of the first mesh, i.e. from it towards the second.
-fn edge_edge_contacts(
-    faces1: &[CandidateFace],
-    faces2: &[CandidateFace],
-    tol: Float,
-    contacts: &mut Vec<DeepContact>,
-) {
-    let tol_sq = tol * tol;
-    let edges1 = distinct_edges(faces1);
-    let edges2 = distinct_edges(faces2);
-    let near = NearIndex::of_edges(&edges2);
-
-    for edge1 in edges1.iter() {
-        let [a, b] = &edge1.ends;
-        let reach = Aabb::new(a.inf(b), a.sup(b)).inflated(tol);
-        for edge2 in near.within(&reach).map(|i| &edges2[i]) {
-            let [c, d] = &edge2.ends;
-            let Some(found) = edge_edge_contact((a, b), &edge1.outward, (c, d), tol_sq) else {
-                continue;
-            };
-
-            push_welded(contacts, judged_through(found, edge1, edge2));
-        }
-    }
+    tol_sq: Float,
+) -> Option<DeepContact> {
+    let (_closest, offset) = point_triangle_contact(point, face, tol_sq)?;
+    Some(DeepContact {
+        contact: Contact::new(*point, UnitVector3::new_normalize(sign * normal)),
+        depth: -offset.dot(normal),
+    })
 }
 
 /// Below this, two edges are touching rather than apart or through each other,
@@ -233,53 +381,6 @@ fn judged_through(found: DeepContact, edge1: &MeshEdge, edge2: &MeshEdge) -> Dee
     DeepContact {
         contact: Contact::new(found.contact.point, normal),
         depth,
-    }
-}
-
-/// The vertices or edges one side of a mesh-mesh test brings, indexed so that
-/// each feature of the other side is tested only against the ones that can
-/// reach it.
-///
-/// The shared box `mesh_mesh_collide` cuts both meshes down to is all of the
-/// overlap between their bounds, and that can still be most of two meshes: two
-/// gears in mesh share a box the height of a gear and as wide as their teeth
-/// overlap, holding several hundred features of each, and testing every one
-/// against every one was millions of tests a step. The contact tests themselves
-/// only ever report a feature within `tol` of the other, so one whose box comes
-/// nowhere near the other's, grown by `tol`, cannot contact it and is skipped.
-///
-/// Built on the same BVH a mesh keeps over its faces, with each vertex or edge
-/// standing in as a triangle with its corners run together.
-struct NearIndex {
-    bvh: Bvh,
-}
-
-impl NearIndex {
-    fn of_points(points: &[Vector3<Float>]) -> Self {
-        let faces: Vec<[usize; 3]> = (0..points.len()).map(|i| [i, i, i]).collect();
-        Self {
-            bvh: Bvh::build(points, &faces),
-        }
-    }
-
-    fn of_edges(edges: &[MeshEdge]) -> Self {
-        let ends: Vec<Vector3<Float>> = edges.iter().flat_map(|edge| edge.ends).collect();
-        let faces: Vec<[usize; 3]> = (0..edges.len())
-            .map(|i| [2 * i, 2 * i + 1, 2 * i + 1])
-            .collect();
-        Self {
-            bvh: Bvh::build(&ends, &faces),
-        }
-    }
-
-    /// The indices of the features whose boxes overlap `reach`, in the order
-    /// they were given -- the order an unpruned scan would visit them in, so
-    /// that which of two coincident contacts the weld keeps is the same as it
-    /// would be without the index
-    fn within(&self, reach: &Aabb) -> impl Iterator<Item = usize> {
-        let mut found = self.bvh.collect_overlapping(&reach.min, &reach.max);
-        found.sort_unstable();
-        found.into_iter()
     }
 }
 
@@ -546,11 +647,12 @@ mod tests {
 
         let contacts = mesh_mesh_collide(&along_x, &Isometry3::identity(), &along_y, &across);
 
-        // The four crossings of the bars' long top and bottom edges, plus the
-        // five the diagonals the two faces are triangulated along make: each
-        // diagonal crosses the other bar's two long edges, and they cross each
-        // other over the middle
-        assert_eq!(contacts.len(), 9);
+        // The four crossings of the bars' long top and bottom edges, and
+        // nothing where the diagonals the two faces are triangulated along
+        // cross them or each other: those are flat edges, and a crossing of
+        // one lies inside the patch the four corners already hold up -- see
+        // `FLAT_EDGE_COSINE`
+        assert_eq!(contacts.len(), 4);
         for corner in [
             vector![0.05, 0.05, 0.04975],
             vector![0.05, -0.05, 0.04975],

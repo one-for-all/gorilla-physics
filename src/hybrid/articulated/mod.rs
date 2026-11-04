@@ -102,10 +102,16 @@ pub struct Articulated {
     collision_bounds: Vec<Option<CollisionBound>>,
 }
 
-/// A box in a body's own frame holding every collider the body carries.
+/// A box in a body's own frame holding every collider the body carries, and
+/// a sphere about the box's centre holding them as well.
 struct CollisionBound {
     min: Vector3<Float>,
     max: Vector3<Float>,
+    /// How far from the box's centre any point of any collider is. Taken over
+    /// the colliders themselves -- a mesh's vertices, a sphere's surface -- so
+    /// that it is the reach of the body rather than of its box: a gear is a
+    /// disc, whose box reaches half as far again into its corners.
+    radius: Float,
     /// How many visuals the body had when the box was taken. A body whose
     /// count has moved since is not judged by it, so a collider pushed on after
     /// the build is still looked at.
@@ -142,9 +148,44 @@ impl CollisionBound {
                 }
             }
         }
-        any.then_some(CollisionBound {
+        if !any {
+            return None;
+        }
+
+        let center = (min + max) / 2.;
+        let mut radius: Float = 0.;
+        for (visual, iso, _color, _mu, collidable) in body.visual.iter() {
+            if !collidable {
+                continue;
+            }
+            let from_center = |point: Point3<Float>| ((iso * point).coords - center).norm();
+            let reach = match visual {
+                Visual::RigidMesh(mesh) => mesh
+                    .vertices
+                    .iter()
+                    .map(|v| from_center(Point3::from(*v)))
+                    .fold(0., Float::max),
+                Visual::Sphere(sphere) => from_center(Point3::origin()) + sphere.r,
+                Visual::Cuboid(cuboid) => {
+                    let half = cuboid.half_extents();
+                    let mut reach: Float = 0.;
+                    for x in [-half.x, half.x] {
+                        for y in [-half.y, half.y] {
+                            for z in [-half.z, half.z] {
+                                reach = reach.max(from_center(Point3::new(x, y, z)));
+                            }
+                        }
+                    }
+                    reach
+                }
+                Visual::Point(_) => from_center(Point3::origin()),
+            };
+            radius = radius.max(reach);
+        }
+        Some(CollisionBound {
             min,
             max,
+            radius,
             visuals: body.visual.len(),
         })
     }
@@ -247,6 +288,21 @@ impl Articulated {
             return None;
         }
         Some(Aabb::new(bound.min, bound.max).transformed(&rigid.pose.to_isometry()))
+    }
+
+    /// A sphere around everything body `body` collides with, in world frame:
+    /// its centre and its radius. For bounding how fast any point of the body
+    /// can be moving, which its spin times this radius does more tightly than
+    /// times the reach of its box. `None` when [`Self::world_collision_box`]
+    /// is, and for the same reasons.
+    pub fn world_collision_sphere(&self, body: usize) -> Option<(Vector3<Float>, Float)> {
+        let bound = self.collision_bounds.get(body)?.as_ref()?;
+        let rigid = &self.bodies[body];
+        if rigid.visual.len() != bound.visuals {
+            return None;
+        }
+        let center = rigid.pose.to_isometry() * Point3::from((bound.min + bound.max) / 2.);
+        Some((center.coords, bound.radius))
     }
 
     /// The pairs of its own bodies to test against each other, each as

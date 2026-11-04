@@ -6,8 +6,11 @@ use itertools::izip;
 use na::{Isometry3, Point3, UnitVector3, Vector3};
 
 use crate::{
-    collision::mesh::projected_barycentric_coord, hybrid::visual::rigid_mesh::RigidMesh,
-    types::Float, util::tangentials, PI,
+    collision::{bvh::Bvh, mesh::projected_barycentric_coord},
+    hybrid::visual::rigid_mesh::RigidMesh,
+    types::Float,
+    util::tangentials,
+    PI,
 };
 
 /// How far apart two colliders can be and still count as touching.
@@ -692,9 +695,18 @@ impl MeshEdge {
     /// share a bottom plane put a diagonal of one ring's bottom face 0.8 mm
     /// beside a flank of the other, a hair above that plane and so behind it,
     /// and that pair was held as if 0.8 mm deep.
+    ///
+    /// An offset lying *in* the plane of one of the faces counts as behind it,
+    /// to within [`EDGE_PLANE_SINE`]. Two square bars laid across each other
+    /// and pressed together cross with each long edge of one exactly over a
+    /// side face of the other, so the line between their crossing edges runs
+    /// down that face; asking for it to be strictly behind turned every one of
+    /// those crossings into a pair apart, whose normal then pulled the upper
+    /// bar down through the lower one.
     pub fn has_inside(&self, offset: &Vector3<Float>) -> bool {
         let normals = &self.normals[..self.faces.min(2)];
-        if !normals.iter().all(|normal| offset.dot(normal) < 0.) {
+        let level = EDGE_PLANE_SINE * offset.norm();
+        if !normals.iter().all(|normal| offset.dot(normal) <= level) {
             return false;
         }
         let (Some(out), Some(outward)) =
@@ -710,6 +722,11 @@ impl MeshEdge {
         out.dot(&outward) >= spread - EDGE_CONE_SLACK
     }
 }
+
+/// How far in front of a face plane, as a share of its length, the offset from
+/// an edge may rise and still count as behind that face -- i.e. lying in the
+/// plane, give or take rounding. See [`MeshEdge::has_inside`].
+pub const EDGE_PLANE_SINE: Float = 1e-9;
 
 /// How far outside the cone of an edge's face normals, as a cosine, the way out
 /// of a point behind both faces may still lie for the point to count as inside
@@ -768,6 +785,330 @@ pub fn distinct_edges(faces: &[CandidateFace]) -> Vec<MeshEdge> {
         .into_iter()
         .filter_map(|key| edges.remove(&key))
         .collect()
+}
+
+/// The features of a mesh that the mesh-mesh contact path tests one by one --
+/// its distinct corners and its distinct edges, each indexed by a BVH in the
+/// mesh's own frame -- and the way each of its faces faces.
+///
+/// None of it moves with the mesh, so it is worked out once, the first time
+/// the mesh is tested against another (see `RigidMesh::contact_features`),
+/// rather than on every step for the faces that happen to be near. Doing it
+/// per step was most of what a step cost: two gears in mesh share a region
+/// holding thousands of faces, and every one of them had its edges hashed and
+/// its corners indexed again sixty times a frame, to find the few dozen that
+/// were actually near the other gear.
+///
+/// It is also more right than what it replaced. An edge's outward direction
+/// is the sum over the faces carrying it, and those used to be the faces that
+/// happened to fall in the region looked at; an edge at its border kept one
+/// face's normal and passed for a boundary edge. Here an edge of a closed mesh
+/// always has both.
+#[derive(Clone, Debug)]
+pub struct MeshFeatures {
+    /// The distinct corners, as indices into the mesh's vertices: one per
+    /// position, the one `RigidMesh::canonical` names
+    pub corners: Vec<usize>,
+    /// Over `corners`, each a box of no size
+    pub corner_bvh: Bvh,
+    /// The distinct edges of the faces that have an area, but for the flat
+    /// ones -- see [`FLAT_EDGE_COSINE`]
+    pub edges: Vec<FeatureEdge>,
+    /// Over `edges`, each boxed by its two ends
+    pub edge_bvh: Bvh,
+    /// Each face's unit outward normal, or `None` for a face with no area --
+    /// which has no outward direction to report, and no room on it for a
+    /// vertex to land either
+    pub face_normals: Vec<Option<Vector3<Float>>>,
+    /// Over the faces that have an area, each cut into pieces its boxes fit
+    /// -- see [`Bvh::over_pieces`] and [`face_pieces`]
+    pub face_bvh: Bvh,
+    /// Per corner and per edge, the box around the normals of the faces
+    /// around it -- what the trees hold, kept to ask of a single pair
+    pub corner_facing: Vec<(Vector3<Float>, Vector3<Float>)>,
+    pub edge_facing: Vec<(Vector3<Float>, Vector3<Float>)>,
+    /// A sphere around the mesh, in its own frame: the centre of its box, and
+    /// how far from there its furthest vertex is
+    pub center: Vector3<Float>,
+    pub radius: Float,
+    /// Different for every set of features ever built, so that what was
+    /// worked out from one is never taken for another's -- see
+    /// `MeshPairCache`
+    pub id: u64,
+    // All three trees know which way the surface faces under each of their
+    // boxes -- a face its own normal, a corner or an edge those of the faces
+    // around it -- so that walking two of them together leaves out what
+    // cannot face; see `Bvh::with_normals`.
+}
+
+/// How much of the box around a piece of a face the piece has to fill, as a
+/// share of the box's largest side, for the box to stand for it -- see
+/// [`face_pieces`]. A right-angled triangle lying along the axes fills half.
+const PIECE_FILL: Float = 0.25;
+
+/// The smallest a piece is cut to, as a share of the diagonal of the whole
+/// mesh's box: past this a sliver is left as it is, however thin.
+const PIECE_LEAST: Float = 0.01;
+
+/// The boxes of the pieces of triangle `corners`, cut in halves across the
+/// longest side of its box until each piece fills enough of its own -- or is
+/// as small as `least` across
+fn face_pieces(corners: [Vector3<Float>; 3], least: Float, out: &mut Vec<(Vector3<Float>, Vector3<Float>)>) {
+    fn bounds(polygon: &[Vector3<Float>]) -> (Vector3<Float>, Vector3<Float>) {
+        polygon.iter().fold(
+            (Vector3::repeat(Float::MAX), Vector3::repeat(Float::MIN)),
+            |(min, max), p| (min.inf(p), max.sup(p)),
+        )
+    }
+    fn area(polygon: &[Vector3<Float>]) -> Float {
+        let mut twice = Vector3::zeros();
+        for i in 1..polygon.len().saturating_sub(1) {
+            twice += (polygon[i] - polygon[0]).cross(&(polygon[i + 1] - polygon[0]));
+        }
+        twice.norm() / 2.
+    }
+    /// The part of the convex `polygon` on the side of `at` along `axis`
+    /// that `keep_below` says
+    fn clip(polygon: &[Vector3<Float>], axis: usize, at: Float, keep_below: bool) -> Vec<Vector3<Float>> {
+        let inside = |p: &Vector3<Float>| if keep_below { p[axis] <= at } else { p[axis] >= at };
+        let mut out = vec![];
+        for i in 0..polygon.len() {
+            let (p, q) = (&polygon[i], &polygon[(i + 1) % polygon.len()]);
+            if inside(p) {
+                out.push(*p);
+            }
+            if inside(p) != inside(q) {
+                let t = (at - p[axis]) / (q[axis] - p[axis]);
+                let mut crossing = p + (q - p) * t;
+                crossing[axis] = at;
+                out.push(crossing);
+            }
+        }
+        out
+    }
+    fn cut(polygon: Vec<Vector3<Float>>, least: Float, depth: usize, out: &mut Vec<(Vector3<Float>, Vector3<Float>)>) {
+        if polygon.len() < 3 {
+            return;
+        }
+        let (min, max) = bounds(&polygon);
+        let extent = max - min;
+        let largest_side = (extent.x * extent.y).max(extent.y * extent.z).max(extent.x * extent.z);
+        if depth >= 12 || extent.norm() <= least || area(&polygon) >= PIECE_FILL * largest_side {
+            out.push((min, max));
+            return;
+        }
+        let axis = extent.imax();
+        let at = (min[axis] + max[axis]) / 2.;
+        cut(clip(&polygon, axis, at, true), least, depth + 1, out);
+        cut(clip(&polygon, axis, at, false), least, depth + 1, out);
+    }
+    cut(corners.to_vec(), least, 0, out);
+}
+
+/// How closely the normals of the two faces either side of an edge have to
+/// agree, as a cosine, for the edge to be a flat one -- the two faces lying in
+/// one plane -- which [`MeshFeatures`] leaves out. About 45 microradians: a
+/// flat face a CAD exporter cuts into triangles comes out a few orders of
+/// magnitude flatter than that, while the facets of a curved surface meet at
+/// a degree or so.
+pub const FLAT_EDGE_COSINE: Float = 1. - 1e-9;
+
+/// An edge of a mesh as [`MeshFeatures`] keeps it: in the mesh's own frame, by
+/// the vertex indices of its ends. See [`MeshEdge`] for the rest.
+#[derive(Clone, Debug)]
+pub struct FeatureEdge {
+    pub ends: [usize; 2],
+    pub outward: Vector3<Float>,
+    pub normals: [Vector3<Float>; 2],
+    pub faces: usize,
+}
+
+impl FeatureEdge {
+    /// The edge as a [`MeshEdge`], carried by `iso` into the working frame, or
+    /// left where it is when the mesh is already in it
+    pub fn placed(&self, mesh: &RigidMesh, iso: Option<&Isometry3<Float>>) -> MeshEdge {
+        match iso {
+            None => MeshEdge {
+                ends: self.ends.map(|i| mesh.vertices[i]),
+                outward: self.outward,
+                normals: self.normals,
+                faces: self.faces,
+            },
+            Some(iso) => MeshEdge {
+                ends: self
+                    .ends
+                    .map(|i| (iso * Point3::from(mesh.vertices[i])).coords),
+                outward: iso.rotation * self.outward,
+                normals: self.normals.map(|normal| iso.rotation * normal),
+                faces: self.faces,
+            },
+        }
+    }
+}
+
+impl MeshFeatures {
+    pub fn of(mesh: &RigidMesh) -> Self {
+        let face_normals: Vec<Option<Vector3<Float>>> = mesh
+            .faces
+            .iter()
+            .map(|face| {
+                let [a, b, c] = face.map(|i| mesh.vertices[i]);
+                let normal = (b - a).cross(&(c - a));
+                (normal.norm_squared() > DEGENERATE_FACE_AREA * DEGENERATE_FACE_AREA)
+                    .then(|| normal.normalize())
+            })
+            .collect();
+
+        // The corners of the faces that have an area -- not every vertex the
+        // file lists, since one no face uses is not on the surface at all
+        let mut on_surface = vec![false; mesh.vertices.len()];
+        for (face, normal) in izip!(mesh.faces.iter(), face_normals.iter()) {
+            if normal.is_some() {
+                for &corner in face.iter() {
+                    on_surface[mesh.canonical[corner]] = true;
+                }
+            }
+        }
+        let corners: Vec<usize> = (0..mesh.vertices.len())
+            .filter(|&i| on_surface[i])
+            .collect();
+        let corner_points: Vec<Vector3<Float>> =
+            corners.iter().map(|&i| mesh.vertices[i]).collect();
+
+        // Which way the surface faces at each corner: the box around the
+        // normals of every face it is a corner of -- see `Bvh::with_normals`
+        let none = (Vector3::repeat(Float::MAX), Vector3::repeat(Float::MIN));
+        let grow = |held: &mut (Vector3<Float>, Vector3<Float>), normal: &Vector3<Float>| {
+            held.0 = held.0.inf(normal);
+            held.1 = held.1.sup(normal);
+        };
+        let mut facing_at = vec![none; mesh.vertices.len()];
+        for (face, normal) in izip!(mesh.faces.iter(), face_normals.iter()) {
+            if let Some(normal) = normal {
+                for &corner in face.iter() {
+                    grow(&mut facing_at[mesh.canonical[corner]], normal);
+                }
+            }
+        }
+        let corner_facing: Vec<_> = corners.iter().map(|&i| facing_at[i]).collect();
+
+        // The same gathering as `distinct_edges`, over the whole mesh: keyed by
+        // canonical index, so that both visits to an edge find each other on a
+        // mesh that repeats its corners, and numbered in the order the faces
+        // raise them
+        let mut edges: Vec<FeatureEdge> = vec![];
+        let mut edge_facing = vec![];
+        let mut numbered: HashMap<(usize, usize), usize> = HashMap::new();
+        for (face, normal) in izip!(mesh.faces.iter(), face_normals.iter()) {
+            let Some(unit) = normal else {
+                continue;
+            };
+            for k in 0..3 {
+                let ends = [mesh.canonical[face[k]], mesh.canonical[face[(k + 1) % 3]]];
+                match numbered.entry(edge_key(ends[0], ends[1])) {
+                    Entry::Occupied(at) => {
+                        let edge = &mut edges[*at.get()];
+                        edge.outward += unit;
+                        if edge.faces < 2 {
+                            edge.normals[edge.faces] = *unit;
+                        }
+                        edge.faces += 1;
+                        grow(&mut edge_facing[*at.get()], unit);
+                    }
+                    Entry::Vacant(slot) => {
+                        slot.insert(edges.len());
+                        edges.push(FeatureEdge {
+                            ends,
+                            outward: *unit,
+                            normals: [*unit, Vector3::zeros()],
+                            faces: 1,
+                        });
+                        edge_facing.push((*unit, *unit));
+                    }
+                }
+            }
+        }
+        // An edge between two faces lying in one plane is where the mesh was
+        // cut into triangles, not a crease in the solid. Whatever crosses it is
+        // crossing a flat face, and the deepest point of a straight edge on a
+        // flat face is at one of its own ends or where it leaves the face --
+        // over a crease, or a vertex over the face -- all of which the other
+        // passes report. Half the edges of a CAD mesh are these, and on two
+        // gears whose caps share a plane they were nearly every pair the edge
+        // pass looked at, for contacts that only ever landed inside a patch.
+        let creased: Vec<bool> = edges
+            .iter()
+            .map(|edge| edge.faces != 2 || edge.normals[0].dot(&edge.normals[1]) < FLAT_EDGE_COSINE)
+            .collect();
+        let mut kept = creased.iter();
+        edges.retain(|_| *kept.next().unwrap());
+        let mut kept = creased.iter();
+        edge_facing.retain(|_| *kept.next().unwrap());
+
+        // An edge only one face carries is the rim of a surface open there --
+        // a sheet, or a mesh with a hole -- whose other side is as much its
+        // outside as the side its face looks out of. It, and the corners at
+        // its ends, face every way.
+        let everywhere = (Vector3::repeat(-1.), Vector3::repeat(1.));
+        let mut corner_facing = corner_facing;
+        let corner_at: HashMap<usize, usize> =
+            corners.iter().enumerate().map(|(at, &i)| (i, at)).collect();
+        for (edge, facing) in edges.iter().zip(edge_facing.iter_mut()) {
+            if edge.faces == 1 {
+                *facing = everywhere;
+                for end in edge.ends {
+                    if let Some(&at) = corner_at.get(&end) {
+                        corner_facing[at] = everywhere;
+                    }
+                }
+            }
+        }
+        let edge_ends: Vec<Vector3<Float>> = edges
+            .iter()
+            .flat_map(|edge| edge.ends.map(|i| mesh.vertices[i]))
+            .collect();
+
+        let least = PIECE_LEAST * (mesh.aabb_max - mesh.aabb_min).norm();
+        let mut piece_boxes = vec![];
+        let mut piece_faces = vec![];
+        let mut piece_facing = vec![];
+        for (i, (face, normal)) in izip!(mesh.faces.iter(), face_normals.iter()).enumerate() {
+            let Some(normal) = normal else {
+                continue;
+            };
+            let before = piece_boxes.len();
+            face_pieces(face.map(|i| mesh.vertices[i]), least, &mut piece_boxes);
+            let pieces = piece_boxes.len() - before;
+            piece_faces.extend(std::iter::repeat_n(i, pieces));
+            piece_facing.extend(std::iter::repeat_n((*normal, *normal), pieces));
+        }
+        let corner_boxes: Vec<[usize; 3]> = (0..corners.len()).map(|i| [i, i, i]).collect();
+        let edge_boxes: Vec<[usize; 3]> = (0..edges.len())
+            .map(|i| [2 * i, 2 * i + 1, 2 * i + 1])
+            .collect();
+
+        let center = (mesh.aabb_min + mesh.aabb_max) / 2.;
+        let radius = mesh
+            .vertices
+            .iter()
+            .map(|v| (v - center).norm())
+            .fold(0., Float::max);
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        Self {
+            corner_bvh: Bvh::build(&corner_points, &corner_boxes).with_normals(corner_facing.clone()),
+            corner_facing,
+            corners,
+            edge_bvh: Bvh::build(&edge_ends, &edge_boxes).with_normals(edge_facing.clone()),
+            edge_facing,
+            edges,
+            face_normals,
+            face_bvh: Bvh::over_pieces(piece_boxes, piece_faces).with_normals(piece_facing),
+            center,
+            radius,
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
 }
 
 #[cfg(test)]
