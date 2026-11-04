@@ -15,7 +15,8 @@ use crate::{
         cloth::Cloth,
         collision::{
             cuboid_cuboid_collide, cuboid_point_collide, mesh_cuboid_collide,
-            mesh_halfspace_collide, mesh_mesh_collide, mesh_point_collide, mesh_sphere_collide,
+            mesh_halfspace_collide, mesh_mesh_collide_within, mesh_point_collide,
+            mesh_sphere_collide,
             sphere_cuboid_collide, Aabb, Contact, CONTACT_TOLERANCE,
         },
         control::{ArticulatedController, NullArticulatedController},
@@ -26,8 +27,9 @@ use crate::{
         visual::{sphere_collide, Visual},
     },
     types::Float,
+    spatial::spatial_vector::SpatialVector,
     util::{
-        contact_frame_multiplier, spatial_to_linear_velocity_multiplier,
+        contact_frame_multiplier, spatial_to_linear_velocity, spatial_to_linear_velocity_multiplier,
         spatial_vector_transform_multiplier,
     },
 };
@@ -79,6 +81,47 @@ fn boxes_apart(box1: &Option<Aabb>, box2: &Option<Aabb>) -> bool {
     }
 }
 
+/// The narrowest band two meshes are ever searched across for contact. Wide
+/// enough that a contact closed in one step is still found, as touching, in
+/// the next, whatever rounding the solve leaves it with.
+const MESH_CONTACT_FLOOR: Float = 1e-4;
+
+/// How many steps' worth of the two bodies' movement the band covers. The
+/// speeds it is sized from are the ones before the contact solve, which can
+/// speed a body up; two steps' worth leaves room for that.
+const MESH_CONTACT_STEPS: Float = 2.;
+
+/// The fastest any point of a body can be moving at `twist`, bounded over the
+/// body's collision box: the speed at the box's centre, and its spin times how
+/// far the box reaches from there. Unbounded for a body with no box to go by.
+fn reach_speed(twist: &SpatialVector, bounds: &Option<Aabb>) -> Float {
+    let Some(bounds) = bounds else {
+        return Float::INFINITY;
+    };
+    let center = (bounds.min + bounds.max) / 2.;
+    let reach = ((bounds.max - bounds.min) / 2.).norm();
+    spatial_to_linear_velocity(twist, &center).norm() + twist.angular.norm() * reach
+}
+
+/// How far apart two bodies' meshes are searched for contact, from how fast
+/// the two can be moving.
+///
+/// A contact carries the gap it was found across, and the solve closes that
+/// gap and no more, so the band no longer decides where two meshes come to
+/// rest -- they come to rest touching, whatever it is. All it has to do is
+/// catch what the two can close in a step, before they are through each
+/// other. Searching the whole of `CONTACT_TOLERANCE` regardless was most of
+/// the cost of two gears in mesh: their teeth turning at a couple of radians a
+/// second close a few hundredths of a millimetre a step, and a millimetre
+/// band put six hundred features of the two in contact, with a hundred of
+/// them left after reduction as rows of the solve.
+///
+/// Never wider than `CONTACT_TOLERANCE`, so nothing is caught later than it
+/// was before.
+fn mesh_contact_band(speed1: Float, speed2: Float, dt: Float) -> Float {
+    (MESH_CONTACT_STEPS * (speed1 + speed2) * dt + MESH_CONTACT_FLOOR).min(CONTACT_TOLERANCE)
+}
+
 /// Every contact between the colliders of two bodies, each with the
 /// coefficient of friction the pair slides at.
 ///
@@ -86,7 +129,15 @@ fn boxes_apart(box1: &Option<Aabb>, box2: &Option<Aabb>) -> bool {
 /// normal and `rigid2` back against it. Shared by the pass between two
 /// articulated and the pass between two bodies of one, which differ only in
 /// where the two bodies' velocities sit.
-fn body_body_contacts(rigid: &Rigid, rigid2: &Rigid, scene_mu: Float) -> Vec<(Contact, Float)> {
+///
+/// Two meshes look for contact within `mesh_tol` of each other -- see
+/// [`mesh_contact_band`] for how wide that is.
+fn body_body_contacts(
+    rigid: &Rigid,
+    rigid2: &Rigid,
+    scene_mu: Float,
+    mesh_tol: Float,
+) -> Vec<(Contact, Float)> {
     let mut contact_mu_list = vec![];
     for (collider, iso_collider_to_body, _color, mu1, collidable) in rigid.visual.iter() {
         if !collidable {
@@ -127,7 +178,7 @@ fn body_body_contacts(rigid: &Rigid, rigid2: &Rigid, scene_mu: Float) -> Vec<(Co
                         .collect()
                 }
                 (Visual::RigidMesh(mesh), Visual::RigidMesh(mesh2)) => {
-                    mesh_mesh_collide(mesh, &iso, mesh2, &iso2)
+                    mesh_mesh_collide_within(mesh, &iso, mesh2, &iso2, mesh_tol)
                         .into_iter()
                         .map(Contact::flipped)
                         .collect()
@@ -655,6 +706,21 @@ impl Hybrid {
             .iter()
             .map(|a| (0..a.bodies.len()).map(|b| a.world_collision_box(b)).collect())
             .collect();
+        // And how fast any point of it can be moving, now or once this step's
+        // forces have acted, for how wide a band to search its meshes across
+        let body_speeds: Vec<Vec<Float>> = izip!(
+            self.articulated.iter(),
+            v_articulated.iter(),
+            body_boxes.iter()
+        )
+        .map(|(a, v, boxes)| {
+            izip!(a.body_twists(), a.body_twists_at(v), boxes.iter())
+                .map(|(now, free, bounds)| {
+                    reach_speed(&now, bounds).max(reach_speed(&free, bounds))
+                })
+                .collect()
+        })
+        .collect();
 
         // articulated - articulated collision detection
         let mut icol_arti = offset_articulated;
@@ -673,7 +739,12 @@ impl Hybrid {
                         ) {
                             continue;
                         }
-                        let contact_mu_list = body_body_contacts(rigid, rigid2, mu);
+                        let band = mesh_contact_band(
+                            body_speeds[i_articulated][i_joint],
+                            body_speeds[i_articulated2][i_joint2],
+                            dt,
+                        );
+                        let contact_mu_list = body_body_contacts(rigid, rigid2, mu, band);
                         if contact_mu_list.is_empty() {
                             continue;
                         }
@@ -713,8 +784,10 @@ impl Hybrid {
                 if boxes_apart(&boxes[i], &boxes[j]) {
                     continue;
                 }
+                let speeds = &body_speeds[i_articulated];
+                let band = mesh_contact_band(speeds[i], speeds[j], dt);
                 let contact_mu_list =
-                    body_body_contacts(&articulated.bodies[i], &articulated.bodies[j], mu);
+                    body_body_contacts(&articulated.bodies[i], &articulated.bodies[j], mu, band);
                 if contact_mu_list.is_empty() {
                     continue;
                 }

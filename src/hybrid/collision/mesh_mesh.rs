@@ -61,8 +61,24 @@ pub fn mesh_mesh_collide(
     mesh2: &RigidMesh,
     iso2: &Isometry3<Float>,
 ) -> Vec<Contact> {
-    let tol = CONTACT_TOLERANCE;
+    mesh_mesh_collide_within(mesh1, iso1, mesh2, iso2, CONTACT_TOLERANCE)
+}
 
+/// [`mesh_mesh_collide`] across a band of `tol` rather than the whole of
+/// `CONTACT_TOLERANCE`: a feature counts as in contact once it is within `tol`
+/// of the other mesh.
+///
+/// Since every contact carries the gap it was found across, the band only
+/// decides what is caught in time, not where the two come to rest; a caller
+/// that knows how little the two can close in a step can search a narrower
+/// one, and the cost falls steeply with it on a finely faceted mesh.
+pub fn mesh_mesh_collide_within(
+    mesh1: &RigidMesh,
+    iso1: &Isometry3<Float>,
+    mesh2: &RigidMesh,
+    iso2: &Isometry3<Float>,
+    tol: Float,
+) -> Vec<Contact> {
     // Mesh 2's frame to mesh 1's, which is the frame the rest of this works in
     let mesh2_to_1 = iso1.inverse() * iso2;
 
@@ -171,8 +187,52 @@ fn edge_edge_contacts(
                 continue;
             };
 
-            push_welded(contacts, found);
+            push_welded(contacts, judged_through(found, edge1, edge2));
         }
+    }
+}
+
+/// Below this, two edges are touching rather than apart or through each other,
+/// and the line between them says nothing about which way is out.
+const EDGE_TOUCHING: Float = 1e-9;
+
+/// An edge-edge contact, with whether the two edges are through each other
+/// settled by the faces that carry each of them rather than by the sign of the
+/// gap along their summed normal.
+///
+/// `edge_edge_contact` orients the common perpendicular out of the first mesh
+/// by that sum, and calls the pair deep when the second edge sits back along
+/// it. On a finely faceted curve -- the chamfered rim of a gear tooth -- the
+/// sum can stand nearly square on the perpendicular, so edges up to the whole
+/// tolerance *apart* came out deep, with their normal pointing back into the
+/// first mesh. A deep contact is held where it is, so two gears in mesh were
+/// held by thirty of them and could not turn at all.
+///
+/// The pair is through each other only if each edge's closest point lies
+/// inside the other mesh at the other edge -- see [`MeshEdge::has_inside`]. Otherwise they are apart, and the
+/// normal runs from the first edge to the second, the distance between them
+/// being the gap. Edges all but touching keep what `edge_edge_contact` said,
+/// since that is the case its orientation rule exists for: a body at rest on
+/// another, where the gap is too small to point anywhere.
+fn judged_through(found: DeepContact, edge1: &MeshEdge, edge2: &MeshEdge) -> DeepContact {
+    // From the first edge's closest point to the second's: the perpendicular
+    // `found` runs along, back by its depth
+    let offset = -found.depth * found.contact.normal.into_inner();
+    let distance = offset.norm();
+    if distance < EDGE_TOUCHING {
+        return found;
+    }
+
+    let through = edge1.has_inside(&offset) && edge2.has_inside(&-offset);
+    let normal = UnitVector3::new_unchecked(offset / distance);
+    let (normal, depth) = if through {
+        (-normal, distance)
+    } else {
+        (normal, -distance)
+    };
+    DeepContact {
+        contact: Contact::new(found.contact.point, normal),
+        depth,
     }
 }
 
@@ -283,7 +343,10 @@ mod tests {
     use crate::{
         assert_vec_close,
         hybrid::{
-            collision::{mesh_mesh::mesh_mesh_collide, shared::SUPPORT_DIRECTIONS},
+            collision::{
+                mesh_mesh::mesh_mesh_collide,
+                shared::{MESH_CONTACT_SLOP, MESH_PUSH_OUT_MAX, SUPPORT_DIRECTIONS},
+            },
             visual::rigid_mesh::RigidMesh,
         },
         types::Float,
@@ -415,24 +478,36 @@ mod tests {
     }
 
     /// A contact found within tolerance of touching carries the distance still
-    /// left to close, so the solve can let the two close it; one already
-    /// through the face carries none, and is held rather than pushed out
+    /// left to close, so the solve can let the two close it; one through the
+    /// face by more than the slop is pushed back out
     #[test]
     fn mesh_mesh_collide_reports_the_gap_left() {
         let spike = spike_mesh();
         let slab = box_mesh(4., 4., 1.);
         let spike_iso = Isometry3::translation(0.5, 0., 0.);
 
+        // Apart: it may close the gap, and the slop past it
         let gap = 4e-4;
         let hovering = Isometry3::translation(0., 0., 1.5 + gap);
         let contacts = mesh_mesh_collide(&spike, &spike_iso, &slab, &hovering);
         assert_eq!(contacts.len(), 1);
-        assert!((contacts[0].gap - gap).abs() < 1e-9, "{}", contacts[0].gap);
+        let allowed = gap + MESH_CONTACT_SLOP;
+        assert!((contacts[0].gap - allowed).abs() < 1e-9, "{}", contacts[0].gap);
 
+        // Within the slop: it may close what is left of it
+        let within = MESH_CONTACT_SLOP / 2.;
+        let resting = Isometry3::translation(0., 0., 1.5 - within);
+        let contacts = mesh_mesh_collide(&spike, &spike_iso, &slab, &resting);
+        assert_eq!(contacts.len(), 1);
+        let allowed = MESH_CONTACT_SLOP - within;
+        assert!((contacts[0].gap - allowed).abs() < 1e-9, "{}", contacts[0].gap);
+
+        // Half a millimetre through: it is eased back out, at no more than
+        // the cap a step
         let sunk = Isometry3::translation(0., 0., 1.4995);
         let contacts = mesh_mesh_collide(&spike, &spike_iso, &slab, &sunk);
         assert_eq!(contacts.len(), 1);
-        assert_eq!(contacts[0].gap, 0.);
+        assert!((contacts[0].gap + MESH_PUSH_OUT_MAX).abs() < 1e-12, "{}", contacts[0].gap);
     }
 
     /// The contact is the same one wherever in the world the pair sits: moving

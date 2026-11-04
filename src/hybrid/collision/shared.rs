@@ -84,15 +84,18 @@ pub struct Contact {
     pub point: Vector3<Float>,
     /// Which way the contact pushes, running from the first body to the second
     pub normal: UnitVector3<Float>,
-    /// How far apart the two still are along the normal, never negative: a
-    /// contact found within tolerance of touching, rather than touching.
+    /// How far the two may close along the normal in this step: the solve
+    /// holds the contact to `v_n >= -gap / dt`. Positive for a contact found
+    /// within tolerance of touching rather than touching, and negative for
+    /// one far enough through that it should open up.
     ///
     /// The solve lets the two close this much in a step and no more, rather
     /// than holding them where they are. Holding them is what a contact that
     /// is touching wants, and wrong for one a tolerance away: two gears in
     /// mesh carry each tooth tip to within half a millimetre of the other
     /// gear's root and back out again, and a contact that refused to close
-    /// that last part of the tolerance would refuse to turn them at all.
+    /// that last part of the tolerance would refuse to turn them at all. See
+    /// [`DeepContact::into_contact`] for how a mesh contact sets it.
     ///
     /// Zero, i.e. hold where they are, for every routine that does not measure
     /// it.
@@ -108,14 +111,10 @@ impl Contact {
         }
     }
 
-    /// The same contact, with `gap` still to close before the two touch.
-    /// Anything below zero -- the two already through each other -- is held
-    /// where it is rather than pushed back out.
+    /// The same contact, allowed to close by `gap` this step -- or, negative,
+    /// made to open by that much. See [`Contact::gap`].
     pub fn with_gap(self, gap: Float) -> Self {
-        Self {
-            gap: gap.max(0.),
-            ..self
-        }
+        Self { gap, ..self }
     }
 
     /// The same contact seen from the other body, i.e. with the normal running
@@ -150,10 +149,49 @@ pub struct DeepContact {
     pub depth: Float,
 }
 
+/// How far two meshes may sink into each other before a contact between them
+/// holds: five micrometres.
+///
+/// A rigid contact held at exactly zero is one no faceted mesh can slide along.
+/// Two triangulated gear flanks are only nearly conjugate -- each facet a chord
+/// a few micrometres inside the involute it stands for -- so turning a pair in
+/// mesh asks for a few micrometres of overlap at one tooth or another every
+/// few hundredths of a radian, and a contact holding at zero turns that into a
+/// dead stop. So does any pair of faceted curves rolling or sliding on each
+/// other.
+///
+/// It cannot be much more, either. The flank doing the driving rides at the
+/// full slop, which turns one gear against the other by that much, and the
+/// module-2 pair this was tuned on brings each tooth tip within a few tens of
+/// micrometres of the other gear's root fillet: at twenty, the tips caught the
+/// fillets. Five turned the pair both ways round without friction, where zero
+/// and ten each stalled one way.
+pub const MESH_CONTACT_SLOP: Float = 5e-6;
+
+/// What share of the overlap past [`MESH_CONTACT_SLOP`] a step takes back out.
+pub const MESH_PUSH_OUT_RATE: Float = 0.1;
+
+/// The most a step pushes two meshes apart by. A depth is only as good as the
+/// face it was measured to, and one measured to the wrong face -- the far side
+/// of a thin part -- can be large; this keeps such a mistake from throwing the
+/// bodies apart.
+pub const MESH_PUSH_OUT_MAX: Float = 5e-6;
+
 impl DeepContact {
-    /// The contact, carrying what is left of the tolerance band as its gap
+    /// The contact, with the gap it may close this step.
+    ///
+    /// Apart, or through each other by less than [`MESH_CONTACT_SLOP`], the
+    /// two may close to the slop. Through each other by more, they are eased
+    /// back out a share of the excess a step, rather than held where they are:
+    /// held, an overlap the slop did not cover would stay for good, and every
+    /// further one would add to it.
     pub fn into_contact(self) -> Contact {
-        self.contact.with_gap(-self.depth)
+        let gap = if self.depth <= MESH_CONTACT_SLOP {
+            MESH_CONTACT_SLOP - self.depth
+        } else {
+            -(MESH_PUSH_OUT_RATE * (self.depth - MESH_CONTACT_SLOP)).min(MESH_PUSH_OUT_MAX)
+        };
+        self.contact.with_gap(gap)
     }
 }
 
@@ -627,7 +665,56 @@ pub struct MeshEdge {
     pub ends: [Vector3<Float>; 2],
     /// The sum of the unit normals of the candidate faces carrying it
     pub outward: Vector3<Float>,
+    /// Those unit normals one by one, the first two of them -- an edge of a
+    /// closed mesh has exactly two, and one whose neighbour is out of the
+    /// region being looked at has one. See [`MeshEdge::has_behind`].
+    pub normals: [Vector3<Float>; 2],
+    /// How many of `normals` are filled in
+    pub faces: usize,
 }
+
+impl MeshEdge {
+    /// Whether `offset`, taken from a point on the edge, points into the mesh
+    /// there: behind every face carrying the edge.
+    ///
+    /// That is the inside of a convex edge -- a corner of the solid -- which is
+    /// the only kind an edge-edge contact can be through. Two edges a sliver
+    /// apart on a faceted curve pass the sum-of-normals test either way round,
+    /// since the sum can stand nearly square on the line between them; asking
+    /// each face in turn cannot be fooled like that.
+    ///
+    /// Behind both faces is only inside close to the edge, though, and the
+    /// faces of a finely faceted mesh are a fraction of the contact tolerance
+    /// across. So the way back out, `-offset`, also has to lie among the
+    /// faces' own normals -- straight back out through the corner -- give or
+    /// take [`EDGE_CONE_SLACK`]. An offset running along a face rather than
+    /// out of it is beside the mesh, not in it: two gears whose toothed rings
+    /// share a bottom plane put a diagonal of one ring's bottom face 0.8 mm
+    /// beside a flank of the other, a hair above that plane and so behind it,
+    /// and that pair was held as if 0.8 mm deep.
+    pub fn has_inside(&self, offset: &Vector3<Float>) -> bool {
+        let normals = &self.normals[..self.faces.min(2)];
+        if !normals.iter().all(|normal| offset.dot(normal) < 0.) {
+            return false;
+        }
+        let (Some(out), Some(outward)) =
+            ((-offset).try_normalize(0.), self.outward.try_normalize(0.))
+        else {
+            return false;
+        };
+        // The cosine of the cone the faces' normals open around their middle
+        let spread = normals
+            .iter()
+            .map(|normal| normal.dot(&outward))
+            .fold(1., Float::min);
+        out.dot(&outward) >= spread - EDGE_CONE_SLACK
+    }
+}
+
+/// How far outside the cone of an edge's face normals, as a cosine, the way out
+/// of a point behind both faces may still lie for the point to count as inside
+/// the mesh at that edge. See [`MeshEdge::has_inside`].
+pub const EDGE_CONE_SLACK: Float = 0.1;
 
 /// The distinct edges of the given faces, each with the way it faces out of the
 /// mesh
@@ -656,12 +743,21 @@ pub fn distinct_edges(faces: &[CandidateFace]) -> Vec<MeshEdge> {
         let unit = face.normal.normalize();
         for (a, b, key) in face.edges() {
             match edges.entry(key) {
-                Entry::Occupied(mut held) => held.get_mut().outward += unit,
+                Entry::Occupied(mut held) => {
+                    let edge = held.get_mut();
+                    edge.outward += unit;
+                    if edge.faces < 2 {
+                        edge.normals[edge.faces] = unit;
+                    }
+                    edge.faces += 1;
+                }
                 Entry::Vacant(slot) => {
                     order.push(key);
                     slot.insert(MeshEdge {
                         ends: [a, b],
                         outward: unit,
+                        normals: [unit, Vector3::zeros()],
+                        faces: 1,
                     });
                 }
             }
