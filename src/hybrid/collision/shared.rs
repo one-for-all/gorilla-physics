@@ -820,6 +820,11 @@ pub struct MeshFeatures {
     /// which has no outward direction to report, and no room on it for a
     /// vertex to land either
     pub face_normals: Vec<Option<Vector3<Float>>>,
+    /// Per face, and per edge of it -- corner `k` to corner `k + 1` -- the
+    /// outward normal of the face across that edge, where the two meet in a
+    /// convex crease: what a point behind the face has to be behind as well
+    /// to be inside the mesh there. See `mesh_mesh`'s `vertex_face_contact`.
+    pub face_guards: Vec<[Option<Vector3<Float>>; 3]>,
     /// Over the faces that have an area, each cut into pieces its boxes fit
     /// -- see [`Bvh::over_pieces`] and [`face_pieces`]
     pub face_bvh: Bvh,
@@ -998,8 +1003,10 @@ impl MeshFeatures {
         // raise them
         let mut edges: Vec<FeatureEdge> = vec![];
         let mut edge_facing = vec![];
+        // The first two faces carrying each edge
+        let mut edge_faces: Vec<[usize; 2]> = vec![];
         let mut numbered: HashMap<(usize, usize), usize> = HashMap::new();
-        for (face, normal) in izip!(mesh.faces.iter(), face_normals.iter()) {
+        for (i_face, (face, normal)) in izip!(mesh.faces.iter(), face_normals.iter()).enumerate() {
             let Some(unit) = normal else {
                 continue;
             };
@@ -1011,6 +1018,7 @@ impl MeshFeatures {
                         edge.outward += unit;
                         if edge.faces < 2 {
                             edge.normals[edge.faces] = *unit;
+                            edge_faces[*at.get()][edge.faces] = i_face;
                         }
                         edge.faces += 1;
                         grow(&mut edge_facing[*at.get()], unit);
@@ -1024,10 +1032,51 @@ impl MeshFeatures {
                             faces: 1,
                         });
                         edge_facing.push((*unit, *unit));
+                        edge_faces.push([i_face, i_face]);
                     }
                 }
             }
         }
+
+        // Each face's convex neighbours, edge by edge: across an edge only two
+        // faces carry, the other one, where its far corner lies behind this
+        // face -- the crease folding away, as at the corner of a solid -- and
+        // it is not flat with this one
+        let face_guards: Vec<[Option<Vector3<Float>>; 3]> = izip!(mesh.faces.iter(), face_normals.iter())
+            .enumerate()
+            .map(|(i_face, (face, normal))| {
+                let mut guards = [None; 3];
+                let Some(normal) = normal else {
+                    return guards;
+                };
+                for k in 0..3 {
+                    let ends = [mesh.canonical[face[k]], mesh.canonical[face[(k + 1) % 3]]];
+                    let at = numbered[&edge_key(ends[0], ends[1])];
+                    if edges[at].faces != 2 {
+                        continue;
+                    }
+                    let [a, b] = edge_faces[at];
+                    let other = if a == i_face { b } else { a };
+                    // A flat neighbour is the same plane, and no other way out
+                    let Some(other_normal) = face_normals[other]
+                        .filter(|other_normal| other_normal.dot(normal) < FLAT_EDGE_COSINE)
+                    else {
+                        continue;
+                    };
+                    let far = mesh.faces[other]
+                        .iter()
+                        .map(|&i| mesh.canonical[i])
+                        .find(|i| !ends.contains(i));
+                    let Some(far) = far else {
+                        continue;
+                    };
+                    if (mesh.vertices[far] - mesh.vertices[ends[0]]).dot(normal) < 0. {
+                        guards[k] = Some(other_normal);
+                    }
+                }
+                guards
+            })
+            .collect();
         // An edge between two faces lying in one plane is where the mesh was
         // cut into triangles, not a crease in the solid. Whatever crosses it is
         // crossing a flat face, and the deepest point of a straight edge on a
@@ -1103,6 +1152,7 @@ impl MeshFeatures {
             edge_facing,
             edges,
             face_normals,
+            face_guards,
             face_bvh: Bvh::over_pieces(piece_boxes, piece_faces).with_normals(piece_facing),
             center,
             radius,

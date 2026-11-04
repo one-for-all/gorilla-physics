@@ -275,7 +275,8 @@ pub fn mesh_mesh_collide_cached(
         }
         let point = into_1(&mesh2.vertices[features2.corners[i_corner]]);
         let face = mesh1.faces[i_face].map(|i| mesh1.vertices[i]);
-        if let Some(found) = vertex_face_contact(&point, &face, &normal, 1., tol_sq) {
+        let guards = &features1.face_guards[i_face];
+        if let Some(found) = vertex_face_contact(&point, &face, &normal, guards, 1., tol_sq) {
             push_welded(&mut contacts, found);
         }
     }
@@ -291,7 +292,8 @@ pub fn mesh_mesh_collide_cached(
         }
         let point = mesh1.vertices[features1.corners[i_corner]];
         let face = mesh2.faces[i_face].map(|i| into_1(&mesh2.vertices[i]));
-        if let Some(found) = vertex_face_contact(&point, &face, &normal, -1., tol_sq) {
+        let guards = features2.face_guards[i_face].map(|guard| guard.map(|n| rotation * n));
+        if let Some(found) = vertex_face_contact(&point, &face, &normal, &guards, -1., tol_sq) {
             push_welded(&mut contacts, found);
         }
     }
@@ -318,6 +320,12 @@ pub fn mesh_mesh_collide_cached(
         .collect()
 }
 
+/// How much nearer the plane of a face across a convex edge a vertex has to
+/// be, than the face it is behind, to leave through that one instead: rounding,
+/// so that two faces it is all but equally deep behind both keep it rather
+/// than each handing it to the other. See `vertex_face_contact`.
+const GUARD_MARGIN: Float = 1e-12;
+
 /// The contact of a vertex with a face, if it lies over the face and within
 /// `tol` of it: at the vertex, along the face's outward normal turned by
 /// `sign`, as deep as the vertex is below the face
@@ -326,17 +334,42 @@ pub fn mesh_mesh_collide_cached(
 /// reported normal should -- from mesh 1 to mesh 2 -- and -1 when it points
 /// back the other way. How deep the vertex is does not depend on it: below
 /// the face is inside that face's mesh either way.
+///
+/// A vertex behind the face is a contact with it only if the face is the
+/// nearest way out. `guards` are the outward normals, in the same frame, of
+/// the faces across this one's convex edges -- the other sides of a corner of
+/// the solid -- and a vertex nearer the plane of one of those than this one's
+/// leaves through that face instead, or is not inside at all (in front of
+/// it, in the wedge beyond the corner). Every face it is behind reports it,
+/// at the same point, and the weld keeps whichever came first; held along a
+/// face it is not nearest to, it pushes the wrong way. Two gears in mesh do
+/// exactly this at every tooth tip: a vertex of the mating flank sinks a few
+/// micrometres -- within the slop -- into the corner where the tip meets the
+/// tooth's flank, a little nearer the flank than the tip. Held along the tip's
+/// normal, which points nowhere the pair can turn, it locked them; along the
+/// flank's it is the contact the two drive each other through.
 fn vertex_face_contact(
     point: &Vector3<Float>,
     face: &[Vector3<Float>; 3],
     normal: &Vector3<Float>,
+    guards: &[Option<Vector3<Float>>; 3],
     sign: Float,
     tol_sq: Float,
 ) -> Option<DeepContact> {
     let (_closest, offset) = point_triangle_contact(point, face, tol_sq)?;
+    let depth = -offset.dot(normal);
+    if depth > 0. {
+        // Each guard's plane passes through its edge, which starts at the
+        // corner of the same number
+        for (corner, guard) in face.iter().zip(guards.iter()) {
+            if guard.is_some_and(|guard| (point - corner).dot(&guard) > GUARD_MARGIN - depth) {
+                return None;
+            }
+        }
+    }
     Some(DeepContact {
         contact: Contact::new(*point, UnitVector3::new_normalize(sign * normal)),
-        depth: -offset.dot(normal),
+        depth,
     })
 }
 
