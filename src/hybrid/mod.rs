@@ -16,7 +16,7 @@ use crate::{
         articulated::Articulated,
         cloth::Cloth,
         collision::{
-            cuboid_cuboid_collide, cuboid_point_collide, mesh_cuboid_collide,
+            cuboid_cuboid_collide, cuboid_point_collide, lens, mesh_cuboid_collide,
             mesh_halfspace_collide, mesh_mesh_collide_cached, mesh_point_collide,
             mesh_sphere_collide,
             sphere_cuboid_collide, Aabb, Contact, MeshPairCache, CONTACT_TOLERANCE,
@@ -103,19 +103,51 @@ const MESH_CONTACT_FLOOR: Float = 4. * MESH_CONTACT_SLOP;
 /// speed a body up; two steps' worth leaves room for that.
 const MESH_CONTACT_STEPS: Float = 2.;
 
-/// The fastest any point of a body can be moving at `twist`, bounded over a
-/// sphere around its colliders (see `Articulated::world_collision_sphere`):
-/// the speed at the sphere's centre, and its spin times the sphere's radius.
-/// Unbounded for a body with no sphere to go by.
-fn reach_speed(twist: &SpatialVector, sphere: &Option<(Vector3<Float>, Float)>) -> Float {
-    let Some((center, radius)) = sphere else {
+/// How a body is moving, as far as sizing a band against another body goes: its
+/// twist now and once this step's forces have acted, and a sphere around its
+/// colliders (see `Articulated::world_collision_sphere`) if it has one to go by.
+struct BodyMotion {
+    now: SpatialVector,
+    free: SpatialVector,
+    sphere: Option<(Vector3<Float>, Float)>,
+}
+
+/// The fastest a point of one body can be closing on a point of the other, at
+/// either of the two twists each carries. Unbounded if either has no sphere to
+/// go by.
+///
+/// Only the motion *between* the two can close a gap, so whatever they share is
+/// no part of it: two gears in a hand are not closing on each other any faster
+/// for the arm swinging the hand, or the chassis driving the arm. Taking each
+/// body's own speed instead searched every pair on a moving robot as if it were
+/// crossing at the robot's whole speed.
+///
+/// Two points that could touch lie within both spheres, grown by the widest band
+/// there is, so the bound is taken over the lens the two overlap in: the relative
+/// speed at the lens's centre, and the relative spin times its radius. For two
+/// gears the lens sits around the pitch point, where the one rolls on the other
+/// and hardly slides. Two spheres too far apart to overlap have nothing to close
+/// within any band.
+fn closing_speed(body1: &BodyMotion, body2: &BodyMotion) -> Float {
+    let (Some((c1, r1)), Some((c2, r2))) = (&body1.sphere, &body2.sphere) else {
         return Float::INFINITY;
     };
-    spatial_to_linear_velocity(twist, center).norm() + twist.angular.norm() * radius
+    let Some((center, radius)) = lens(c1, r1 + CONTACT_TOLERANCE, c2, r2 + CONTACT_TOLERANCE)
+    else {
+        return 0.;
+    };
+    let between = |twist1: &SpatialVector, twist2: &SpatialVector| {
+        let relative = SpatialVector::new(
+            twist1.angular - twist2.angular,
+            twist1.linear - twist2.linear,
+        );
+        spatial_to_linear_velocity(&relative, &center).norm() + relative.angular.norm() * radius
+    };
+    between(&body1.now, &body2.now).max(between(&body1.free, &body2.free))
 }
 
 /// How far apart two bodies' meshes are searched for contact, from how fast
-/// the two can be moving.
+/// the two can be closing -- see [`closing_speed`].
 ///
 /// A contact carries the gap it was found across, and the solve closes that
 /// gap and no more, so the band no longer decides where two meshes come to
@@ -129,8 +161,8 @@ fn reach_speed(twist: &SpatialVector, sphere: &Option<(Vector3<Float>, Float)>) 
 ///
 /// Never wider than `CONTACT_TOLERANCE`, so nothing is caught later than it
 /// was before.
-fn mesh_contact_band(speed1: Float, speed2: Float, dt: Float) -> Float {
-    (MESH_CONTACT_STEPS * (speed1 + speed2) * dt + MESH_CONTACT_FLOOR).min(CONTACT_TOLERANCE)
+fn mesh_contact_band(closing_speed: Float, dt: Float) -> Float {
+    (MESH_CONTACT_STEPS * closing_speed * dt + MESH_CONTACT_FLOOR).min(CONTACT_TOLERANCE)
 }
 
 /// Every contact between the colliders of two bodies, each with the
@@ -156,6 +188,12 @@ fn body_body_contacts(
     bodies: [usize; 4],
 ) -> Vec<(Contact, Float)> {
     let mut contact_mu_list = vec![];
+    // Asked first, since the loops below place every collider of the one before
+    // finding out that the other has none: a shapeless link between two joints,
+    // against a chassis carrying hundreds of meshes.
+    if rigid.visual.is_empty() || rigid2.visual.is_empty() {
+        return contact_mu_list;
+    }
     for (k, (collider, iso_collider_to_body, _color, mu1, collidable)) in
         rigid.visual.iter().enumerate()
     {
@@ -1006,19 +1044,21 @@ impl Hybrid {
             .iter()
             .map(|a| (0..a.bodies.len()).map(|b| a.world_collision_box(b)).collect())
             .collect();
-        // And how fast any point of it can be moving, now or once this step's
-        // forces have acted, for how wide a band to search its meshes across
-        let body_speeds: Vec<Vec<Float>> = izip!(self.articulated.iter(), v_articulated.iter())
-            .map(|(a, v)| {
-                izip!(a.body_twists(), a.body_twists_at(v))
-                    .enumerate()
-                    .map(|(body, (now, free))| {
-                        let sphere = a.world_collision_sphere(body);
-                        reach_speed(&now, &sphere).max(reach_speed(&free, &sphere))
-                    })
-                    .collect()
-            })
-            .collect();
+        // And how it is moving, now or once this step's forces have acted, for
+        // how wide a band to search its meshes across against another's
+        let body_motions: Vec<Vec<BodyMotion>> =
+            izip!(self.articulated.iter(), v_articulated.iter())
+                .map(|(a, v)| {
+                    izip!(a.body_twists(), a.body_twists_at(v))
+                        .enumerate()
+                        .map(|(body, (now, free))| BodyMotion {
+                            now,
+                            free,
+                            sphere: a.world_collision_sphere(body),
+                        })
+                        .collect()
+                })
+                .collect();
 
         // articulated - articulated collision detection
         let mut icol_arti = offset_articulated;
@@ -1038,8 +1078,10 @@ impl Hybrid {
                             continue;
                         }
                         let band = mesh_contact_band(
-                            body_speeds[i_articulated][i_joint],
-                            body_speeds[i_articulated2][i_joint2],
+                            closing_speed(
+                                &body_motions[i_articulated][i_joint],
+                                &body_motions[i_articulated2][i_joint2],
+                            ),
                             dt,
                         );
                         let contact_mu_list = body_body_contacts(
@@ -1089,8 +1131,8 @@ impl Hybrid {
                 if boxes_apart(&boxes[i], &boxes[j]) {
                     continue;
                 }
-                let speeds = &body_speeds[i_articulated];
-                let band = mesh_contact_band(speeds[i], speeds[j], dt);
+                let motions = &body_motions[i_articulated];
+                let band = mesh_contact_band(closing_speed(&motions[i], &motions[j]), dt);
                 let contact_mu_list = body_body_contacts(
                     &articulated.bodies[i],
                     &articulated.bodies[j],
@@ -1931,6 +1973,64 @@ mod hybrid_tests {
         let v = bar4.twist;
         let origin = vector![0., 0., 0.];
         assert_vec_close!(spatial_to_linear_velocity(&v, &origin), [0., 0., 0.], 1e-4);
+    }
+
+    /// A gap can only be closed by the motion between two bodies, so what they
+    /// share -- a chassis driving, an arm swinging the hand they are both on --
+    /// does not widen the search between them.
+    #[test]
+    fn closing_speed_is_the_motion_between_two_bodies() {
+        use super::{closing_speed, BodyMotion};
+
+        let motion = |angular: Vector3<Float>, linear: Vector3<Float>, x: Float| BodyMotion {
+            now: SpatialVector::new(angular, linear),
+            free: SpatialVector::new(angular, linear),
+            sphere: Some((vector![x, 0., 0.], 1.)),
+        };
+        let at_rest = vector![0., 0., 0.];
+        let carried = vector![0., 3., 0.];
+        let spin = vector![0., 0., 5.];
+
+        // Carried along together, or spun about one axis together, they close
+        // on nothing
+        assert_close!(
+            closing_speed(&motion(at_rest, carried, 0.), &motion(at_rest, carried, 1.)),
+            0.,
+            1e-12
+        );
+        assert_close!(
+            closing_speed(&motion(spin, carried, 0.), &motion(spin, carried, 1.)),
+            0.,
+            1e-12
+        );
+
+        // Moving apart in a straight line is the difference between the two
+        assert_close!(
+            closing_speed(&motion(at_rest, carried, 0.), &motion(at_rest, at_rest, 1.)),
+            3.,
+            1e-12
+        );
+
+        // Too far apart for their spheres to overlap, there is nothing to close
+        assert_close!(
+            closing_speed(&motion(at_rest, carried, 0.), &motion(at_rest, at_rest, 5.)),
+            0.,
+            1e-12
+        );
+
+        // Either twist can be the faster of the two: the free one here
+        let mut pushed = motion(at_rest, at_rest, 0.);
+        pushed.free = SpatialVector::new(at_rest, vector![2., 0., 0.]);
+        assert_close!(
+            closing_speed(&pushed, &motion(at_rest, at_rest, 1.)),
+            2.,
+            1e-12
+        );
+
+        // With no sphere to go by, nothing rules a contact out
+        let mut unbounded = motion(at_rest, at_rest, 0.);
+        unbounded.sphere = None;
+        assert!(closing_speed(&unbounded, &motion(at_rest, at_rest, 1.)).is_infinite());
     }
 
     /// Held at zero relative velocity alone, a pin carried round an arc by

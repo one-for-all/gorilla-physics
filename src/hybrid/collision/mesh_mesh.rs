@@ -123,7 +123,7 @@ const CACHE_MARGIN: Float = 1.;
 /// Cut by the plane the two spheres meet in, the lens is a cap of each ball,
 /// and while neither cap is more than half its ball both fit in the ball
 /// around the circle they meet in. Otherwise the smaller ball holds it.
-fn lens(c1: &Vector3<Float>, r1: Float, c2: &Vector3<Float>, r2: Float) -> Option<(Vector3<Float>, Float)> {
+pub(crate) fn lens(c1: &Vector3<Float>, r1: Float, c2: &Vector3<Float>, r2: Float) -> Option<(Vector3<Float>, Float)> {
     let d = (c2 - c1).norm();
     if d >= r1 + r2 {
         return None;

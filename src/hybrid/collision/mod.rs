@@ -17,6 +17,7 @@ mod sphere_cuboid;
 pub use cuboid_cuboid::cuboid_cuboid_collide;
 pub use mesh_cuboid::mesh_cuboid_collide;
 pub use mesh_halfspace::mesh_halfspace_collide;
+pub(crate) use mesh_mesh::lens;
 pub use mesh_mesh::{
     mesh_mesh_collide, mesh_mesh_collide_cached, mesh_mesh_collide_within, MeshPairCache,
 };
