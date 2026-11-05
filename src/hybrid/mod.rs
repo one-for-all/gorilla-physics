@@ -178,85 +178,78 @@ fn mesh_contact_band(closing_speed: Float, dt: Float) -> Float {
 ///
 /// `caches` keeps what each pair of meshes found for the next step, under
 /// `bodies` -- the two bodies' places, as articulated and body index each --
-/// followed by the two visuals'.
+/// followed by the two visuals'. Only the visuals that can reach each other
+/// are looked at -- see [`Articulated::collider_pairs`].
 fn body_body_contacts(
-    rigid: &Rigid,
-    rigid2: &Rigid,
+    articulated: &Articulated,
+    articulated2: &Articulated,
     scene_mu: Float,
     mesh_tol: Float,
     caches: &mut HashMap<[usize; 6], MeshPairCache>,
     bodies: [usize; 4],
 ) -> Vec<(Contact, Float)> {
+    let [a, i, b, j] = bodies;
     let mut contact_mu_list = vec![];
-    // Asked first, since the loops below place every collider of the one before
-    // finding out that the other has none: a shapeless link between two joints,
-    // against a chassis carrying hundreds of meshes.
-    if rigid.visual.is_empty() || rigid2.visual.is_empty() {
+    let pairs = articulated.collider_pairs(i, articulated2, j);
+    if pairs.is_empty() {
         return contact_mu_list;
     }
-    for (k, (collider, iso_collider_to_body, _color, mu1, collidable)) in
-        rigid.visual.iter().enumerate()
-    {
-        if !collidable {
+    let (rigid, rigid2) = (&articulated.bodies[i], &articulated2.bodies[j]);
+    let (pose, pose2) = (rigid.pose.to_isometry(), rigid2.pose.to_isometry());
+    for (k, l) in pairs {
+        let (collider, iso_collider_to_body, _color, mu1, collidable) = &rigid.visual[k];
+        let (collider2, iso_collider_to_body2, _color2, mu2, collidable2) = &rigid2.visual[l];
+        if !collidable || !collidable2 {
             continue;
         }
-        let iso = rigid.pose.to_isometry() * iso_collider_to_body;
+        let iso = pose * iso_collider_to_body;
         let collider_pos = iso.translation.vector;
+        let iso2 = pose2 * iso_collider_to_body2;
+        let collider_pos2 = iso2.translation.vector;
 
-        for (l, (collider2, iso_collider_to_body2, _color2, mu2, collidable2)) in
-            rigid2.visual.iter().enumerate()
-        {
-            if !collidable2 {
-                continue;
+        // Each of these reports normals running from the first collider
+        // named to the second; what goes into the solve runs from body 2
+        // to body 1
+        let found: Vec<Contact> = match (collider, collider2) {
+            (Visual::Sphere(sphere), Visual::Sphere(sphere2)) => {
+                // swap 2 and 1, so that normal goes from 2 to 1
+                sphere_collide(&collider_pos2, sphere2.r, &collider_pos, sphere.r)
+                    .map(|(cp, n)| Contact::new(cp, n))
+                    .into_iter()
+                    .collect()
             }
-            let iso2 = rigid2.pose.to_isometry() * iso_collider_to_body2;
-            let collider_pos2 = iso2.translation.vector;
+            // TODO: Cuboid - Sphere as well
+            (Visual::Sphere(sphere), Visual::Cuboid(cuboid)) => {
+                sphere_cuboid_collide(&collider_pos, sphere, &iso2, cuboid)
+                    .into_iter()
+                    .map(Contact::flipped)
+                    .collect()
+            }
+            (Visual::Cuboid(cuboid), Visual::Cuboid(cuboid2)) => {
+                cuboid_cuboid_collide(&iso, cuboid, &iso2, cuboid2)
+                    .into_iter()
+                    .map(Contact::flipped)
+                    .collect()
+            }
+            (Visual::RigidMesh(mesh), Visual::RigidMesh(mesh2)) => {
+                let cache = caches.entry([a, i, b, j, k, l]).or_default();
+                mesh_mesh_collide_cached(mesh, &iso, mesh2, &iso2, mesh_tol, Some(cache))
+                    .into_iter()
+                    .map(Contact::flipped)
+                    .collect()
+            }
+            (Visual::Point(_point), Visual::Cuboid(_cuboid)) => {
+                // TODO: Point - cuboid collision detection
+                vec![]
+            }
+            _ => {
+                // only handle the pairs above for now
+                vec![]
+            }
+        };
 
-            // Each of these reports normals running from the first collider
-            // named to the second; what goes into the solve runs from body 2
-            // to body 1
-            let found: Vec<Contact> = match (collider, collider2) {
-                (Visual::Sphere(sphere), Visual::Sphere(sphere2)) => {
-                    // swap 2 and 1, so that normal goes from 2 to 1
-                    sphere_collide(&collider_pos2, sphere2.r, &collider_pos, sphere.r)
-                        .map(|(cp, n)| Contact::new(cp, n))
-                        .into_iter()
-                        .collect()
-                }
-                // TODO: Cuboid - Sphere as well
-                (Visual::Sphere(sphere), Visual::Cuboid(cuboid)) => {
-                    sphere_cuboid_collide(&collider_pos, sphere, &iso2, cuboid)
-                        .into_iter()
-                        .map(Contact::flipped)
-                        .collect()
-                }
-                (Visual::Cuboid(cuboid), Visual::Cuboid(cuboid2)) => {
-                    cuboid_cuboid_collide(&iso, cuboid, &iso2, cuboid2)
-                        .into_iter()
-                        .map(Contact::flipped)
-                        .collect()
-                }
-                (Visual::RigidMesh(mesh), Visual::RigidMesh(mesh2)) => {
-                    let [a, i, b, j] = bodies;
-                    let cache = caches.entry([a, i, b, j, k, l]).or_default();
-                    mesh_mesh_collide_cached(mesh, &iso, mesh2, &iso2, mesh_tol, Some(cache))
-                        .into_iter()
-                        .map(Contact::flipped)
-                        .collect()
-                }
-                (Visual::Point(_point), Visual::Cuboid(_cuboid)) => {
-                    // TODO: Point - cuboid collision detection
-                    vec![]
-                }
-                _ => {
-                    // only handle the pairs above for now
-                    vec![]
-                }
-            };
-
-            let pair_mu = pair_friction(*mu1, *mu2, scene_mu);
-            contact_mu_list.extend(found.into_iter().map(|c| (c, pair_mu)));
-        }
+        let pair_mu = pair_friction(*mu1, *mu2, scene_mu);
+        contact_mu_list.extend(found.into_iter().map(|c| (c, pair_mu)));
     }
     contact_mu_list
 }
@@ -1064,13 +1057,13 @@ impl Hybrid {
         let mut icol_arti = offset_articulated;
         for (i_articulated, articulated) in self.articulated.iter().enumerate() {
             let dof = articulated.dof();
-            for (i_joint, rigid) in articulated.bodies.iter().enumerate() {
+            for i_joint in 0..articulated.bodies.len() {
                 let mut icol_arti2 = icol_arti + dof;
                 for (i_articulated2, articulated2) in
                     self.articulated.iter().enumerate().skip(i_articulated + 1)
                 {
                     let dof2 = articulated2.dof();
-                    for (i_joint2, rigid2) in articulated2.bodies.iter().enumerate() {
+                    for i_joint2 in 0..articulated2.bodies.len() {
                         if boxes_apart(
                             &body_boxes[i_articulated][i_joint],
                             &body_boxes[i_articulated2][i_joint2],
@@ -1085,8 +1078,8 @@ impl Hybrid {
                             dt,
                         );
                         let contact_mu_list = body_body_contacts(
-                            rigid,
-                            rigid2,
+                            articulated,
+                            articulated2,
                             mu,
                             band,
                             &mut self.mesh_pair_caches,
@@ -1134,8 +1127,8 @@ impl Hybrid {
                 let motions = &body_motions[i_articulated];
                 let band = mesh_contact_band(closing_speed(&motions[i], &motions[j]), dt);
                 let contact_mu_list = body_body_contacts(
-                    &articulated.bodies[i],
-                    &articulated.bodies[j],
+                    articulated,
+                    articulated,
                     mu,
                     band,
                     &mut self.mesh_pair_caches,

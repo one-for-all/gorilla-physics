@@ -4,9 +4,9 @@ use itertools::izip;
 use na::{vector, DMatrix, DVector, Matrix1xX, Matrix6xX, Point3, UnitQuaternion, Vector3};
 
 use crate::{
-    collision::halfspace::HalfSpace,
+    collision::{bvh::Bvh, halfspace::HalfSpace},
     hybrid::{
-        collision::{Aabb, HALFSPACE_CONTACT_TOLERANCE},
+        collision::{Aabb, CONTACT_TOLERANCE, HALFSPACE_CONTACT_TOLERANCE},
         rigid::Rigid,
         visual::Visual,
     },
@@ -147,6 +147,9 @@ struct CollisionBound {
     /// count has moved since is not judged by it, so a collider pushed on after
     /// the build is still looked at.
     visuals: usize,
+    /// A tree over each collider's own box, in the same frame, whose items are
+    /// indices into the body's visuals -- see [`Articulated::collider_pairs`].
+    colliders: Bvh,
 }
 
 impl CollisionBound {
@@ -157,29 +160,35 @@ impl CollisionBound {
     fn of(body: &Rigid) -> Option<Self> {
         let mut min = Vector3::repeat(Float::INFINITY);
         let mut max = Vector3::repeat(Float::NEG_INFINITY);
-        let mut any = false;
-        for (visual, iso, _color, _mu, collidable) in body.visual.iter() {
+        let mut boxes = vec![];
+        let mut items = vec![];
+        for (index, (visual, iso, _color, _mu, collidable)) in body.visual.iter().enumerate() {
             if !collidable {
                 continue;
             }
-            any = true;
             let (lo, hi) = match visual {
                 Visual::RigidMesh(mesh) => (mesh.aabb_min, mesh.aabb_max),
                 Visual::Sphere(sphere) => (Vector3::repeat(-sphere.r), Vector3::repeat(sphere.r)),
                 Visual::Cuboid(cuboid) => (-cuboid.half_extents(), cuboid.half_extents()),
                 Visual::Point(_) => (Vector3::zeros(), Vector3::zeros()),
             };
+            let mut collider_min = Vector3::repeat(Float::INFINITY);
+            let mut collider_max = Vector3::repeat(Float::NEG_INFINITY);
             for x in [lo.x, hi.x] {
                 for y in [lo.y, hi.y] {
                     for z in [lo.z, hi.z] {
                         let corner = (iso * Point3::new(x, y, z)).coords;
-                        min = min.inf(&corner);
-                        max = max.sup(&corner);
+                        collider_min = collider_min.inf(&corner);
+                        collider_max = collider_max.sup(&corner);
                     }
                 }
             }
+            min = min.inf(&collider_min);
+            max = max.sup(&collider_max);
+            boxes.push((collider_min, collider_max));
+            items.push(index);
         }
-        if !any {
+        if boxes.is_empty() {
             return None;
         }
 
@@ -218,6 +227,7 @@ impl CollisionBound {
             max,
             radius,
             visuals: body.visual.len(),
+            colliders: Bvh::over_pieces(boxes, items),
         })
     }
 }
@@ -335,6 +345,59 @@ impl Articulated {
         }
         let center = rigid.pose.to_isometry() * Point3::from((bound.min + bound.max) / 2.);
         Some((center.coords, bound.radius))
+    }
+
+    /// The tree over body `body`'s colliders, `None` when
+    /// [`Self::world_collision_box`] is, and for the same reasons.
+    fn collider_tree(&self, body: usize) -> Option<&Bvh> {
+        let bound = self.collision_bounds.get(body)?.as_ref()?;
+        (self.bodies[body].visual.len() == bound.visuals).then_some(&bound.colliders)
+    }
+
+    /// Which colliders of body `body` and of `other`'s body `other_body` could
+    /// be in contact, as `(k, l)` indices into the two bodies' visuals, in
+    /// ascending order -- the order two nested loops over the visuals would
+    /// take them in, which is what decides the weld between coincident contacts.
+    ///
+    /// One box around a body says little about a robot exported from CAD: its
+    /// chassis is hundreds of screws and PCB parts, and a single tall part
+    /// stretches the box over all of them, up into whatever moves above it.
+    /// Then every collider of the one was placed against every collider of the
+    /// other, every step, to find them all apart. Walking the two bodies' trees
+    /// against each other costs what is actually near instead.
+    ///
+    /// Only ever rules pairs out, across the margin `boxes_apart` in
+    /// `Hybrid::step` allows two bodies -- twice as far as any contact is looked
+    /// for -- so the contacts found are the ones the nested loops would find. A
+    /// body whose visuals have changed since its tree was taken has every
+    /// collider of its offered.
+    pub fn collider_pairs(
+        &self,
+        body: usize,
+        other: &Articulated,
+        other_body: usize,
+    ) -> Vec<(usize, usize)> {
+        let mut pairs = vec![];
+        let trees = self.collider_tree(body).zip(other.collider_tree(other_body));
+        if let Some((tree, other_tree)) = trees {
+            let other_to_self = self.bodies[body].pose.to_isometry().inverse()
+                * other.bodies[other_body].pose.to_isometry();
+            tree.visit_near_pairs(other_tree, &other_to_self, 2. * CONTACT_TOLERANCE, |k, l| {
+                pairs.push((k, l))
+            });
+            pairs.sort_unstable();
+        } else {
+            let collidable = |rigid: &Rigid| -> Vec<usize> {
+                (0..rigid.visual.len())
+                    .filter(|&k| rigid.visual[k].4)
+                    .collect()
+            };
+            let others = collidable(&other.bodies[other_body]);
+            for k in collidable(&self.bodies[body]) {
+                pairs.extend(others.iter().map(|&l| (k, l)));
+            }
+        }
+        pairs
     }
 
     /// The pairs of its own bodies to test against each other, each as
@@ -1042,7 +1105,7 @@ mod articulated_tests {
     use crate::{
         assert_close, assert_vec_close,
         collision::halfspace::HalfSpace,
-        hybrid::{articulated::Articulated, rigid::Rigid},
+        hybrid::{articulated::Articulated, collision::CONTACT_TOLERANCE, rigid::Rigid},
         joint::{Joint, JointPosition, JointVelocity},
         spatial::{pose::Pose, transform::Transform3D},
         types::Float,
@@ -1079,6 +1142,61 @@ mod articulated_tests {
         let mut grown = block(w / 2. + 1e-3);
         grown.bodies[0].add_collision_sphere_at(&vector![0., 0., -w], w / 4.);
         assert!(!grown.clears_halfspace(0, &ground));
+    }
+
+    /// A collider is paired with what is near it, not with everything its body
+    /// carries, wherever the two bodies stand and however one is turned; and a
+    /// body grown since its tree was taken has all of it looked at.
+    #[test]
+    fn colliders_are_paired_only_with_what_is_near_them() {
+        // A row of small spheres a metre apart, as a chassis is a spread of parts
+        let mut wide = Rigid::new_sphere(1., 0.01, "wide");
+        for x in 1..20 {
+            wide.add_collision_sphere_at(&vector![x as Float, 0., 0.], 0.01);
+        }
+        // Two spheres a body's own 2 m apart along its y, which a quarter turn
+        // about z lays along the world's -x
+        let mut near = Rigid::new_sphere(1., 0.01, "near");
+        near.add_collision_sphere_at(&vector![0., 2., 0.], 0.01);
+        let quarter_turn = na::Isometry3::from_parts(
+            vector![7., 0., 0.].into(),
+            UnitQuaternion::from_euler_angles(0., 0., PI / 2.),
+        );
+        let bodies = vec![wide, near];
+        let joints = vec![
+            Joint::new_fixed(Transform3D::move_x("wide", WORLD_FRAME, 0.)),
+            Joint::new_fixed(Transform3D::new("near", WORLD_FRAME, &quarter_turn)),
+        ];
+        let mut articulated = Articulated::new(bodies, joints);
+
+        // Sphere 7 under its origin, sphere 5 under the one at its y = 2
+        assert_eq!(
+            articulated.collider_pairs(0, &articulated, 1),
+            vec![(5, 1), (7, 0)]
+        );
+        assert_eq!(
+            articulated.collider_pairs(1, &articulated, 0),
+            vec![(0, 7), (1, 5)]
+        );
+
+        // Moved a millimetre further than the margin, sphere by sphere: none
+        let apart = Rigid::new_sphere(1., 0.01, "apart");
+        let far = Articulated::new(
+            vec![apart],
+            vec![Joint::new_fixed(Transform3D::move_xyz(
+                "apart",
+                WORLD_FRAME,
+                7.,
+                0.02 + 2. * CONTACT_TOLERANCE + 1e-3,
+                0.,
+            ))],
+        );
+        assert!(articulated.collider_pairs(0, &far, 0).is_empty());
+
+        // A collider put on after the build is not in the tree, so the tree is
+        // not trusted to speak for the body
+        articulated.bodies[1].add_collision_sphere_at(&vector![0., 0., 50.], 0.01);
+        assert_eq!(articulated.collider_pairs(0, &articulated, 1).len(), 20 * 3);
     }
 
     #[test]
