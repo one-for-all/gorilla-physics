@@ -475,7 +475,7 @@ mod tests {
     use na::{vector, Isometry3, Point3, Translation3, UnitQuaternion, Vector3};
 
     use crate::{
-        assert_vec_close,
+        assert_close, assert_vec_close,
         hybrid::{
             collision::{
                 mesh_mesh::mesh_mesh_collide,
@@ -609,6 +609,51 @@ mod tests {
         assert_eq!(contacts.len(), 1);
         assert_vec_close!(contacts[0].point, apex, 1e-9);
         assert_vec_close!(*contacts[0].normal, vector![0., 0., -1.], 1e-9);
+    }
+
+    /// Two extruded solids with their caps in one plane, as two gears in mesh
+    /// are, the one's upright edge pressed through the other's wall. Each end of
+    /// that edge crosses the rim of the wall, and that is what holds the two: the
+    /// corner there lies in the plane of the cap however deep it sinks, so the
+    /// vertex-face pass gives it up to the cap. A tilt of the size a CAD export
+    /// leaves makes no difference, either way round.
+    #[test]
+    fn mesh_mesh_collide_holds_an_edge_through_a_wall_whose_cap_it_shares() {
+        // The size of a tooth, since what a tilt moves scales with it
+        let wall = box_mesh(0.01, 0.01, 0.005);
+        let prism = box_mesh(0.002, 0.002, 0.005);
+        let half_diagonal = (2e-6 as Float).sqrt();
+        // Within the slop, and sunk far enough that the contact, halfway across,
+        // does not weld to whatever the corner itself reports
+        let depth = 4e-6;
+        let at = |tilt: Vector3<Float>| {
+            Isometry3::from_parts(
+                Translation3::new(0.005 + half_diagonal - depth, 0., 0.),
+                UnitQuaternion::from_scaled_axis(tilt)
+                    * UnitQuaternion::from_euler_angles(0., 0., PI / 4.),
+            )
+        };
+        let along_wall = |iso: &Isometry3<Float>| {
+            mesh_mesh_collide(&wall, &Isometry3::identity(), &prism, iso)
+                .into_iter()
+                .filter(|contact| contact.normal.x > 0.99)
+                .collect::<Vec<_>>()
+        };
+
+        let contacts = along_wall(&at(Vector3::zeros()));
+        assert_eq!(contacts.len(), 2);
+        for contact in contacts.iter() {
+            assert_close!(contact.point.x, 0.005 - depth / 2., 1e-9);
+            assert_close!(contact.point.z.abs(), 0.0025, 1e-9);
+            assert_close!(contact.gap, MESH_CONTACT_SLOP - depth, 1e-9);
+        }
+
+        for size in [3e-9, 5e-6] {
+            for tilt in [vector![size, 0., 0.], vector![0., size, 0.]] {
+                assert!(!along_wall(&at(tilt)).is_empty(), "tilted by {tilt:?}");
+                assert!(!along_wall(&at(-tilt)).is_empty(), "tilted by {:?}", -tilt);
+            }
+        }
     }
 
     /// A contact found within tolerance of touching carries the distance still

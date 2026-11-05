@@ -42,8 +42,29 @@ pub const WELD_DISTANCE: Float = 1e-6;
 /// A closest point sitting on an endpoint is a corner of one body against the
 /// other, which the vertex-face passes already report -- and report with the
 /// normal of the face the point rests on, rather than with the common
-/// perpendicular of the two edges, which is meaningless there.
+/// perpendicular of the two edges, which is meaningless there. Unless the two
+/// lines really do come closest at that end: see [`EDGE_END_STRAY`].
 pub const EDGE_END_MARGIN: Float = 1e-6;
+
+/// How far the line between two edges' closest points may stray from their
+/// common perpendicular, as a share of its length, for a closest point on an end
+/// to still count as an edge-edge contact.
+///
+/// A closest point clamped onto an end leaves the line between the two running
+/// off wherever that end happens to be, which is what [`EDGE_END_MARGIN`] turns
+/// away. But the two *lines* can come closest exactly at an end, and then the
+/// perpendicular means what it always does. Two extruded gears whose caps share
+/// a plane do this at every tooth: an edge running up a flank ends in the plane
+/// of the other's rim, and the perpendicular of the two is the normal of the
+/// flank. The vertex-face passes cannot stand in for it, since that corner lies
+/// in the plane of the other's cap however deep it sinks, which makes the cap
+/// its nearest way out (`mesh_mesh`'s `vertex_face_contact`). Nothing else holds
+/// two such flanks apart, so a gear turned straight through the other's teeth
+/// where the two were aligned closely enough to leave that end within
+/// [`EDGE_END_MARGIN`] of the rim's plane, and held where a CAD export's
+/// rounding happened to tilt them further: 5 microradians held, 3 nanoradians
+/// did not.
+pub const EDGE_END_STRAY: Float = 0.1;
 
 /// How far from parallel, as the sine of the angle between them, two edges have
 /// to be for their common perpendicular to be a usable contact normal.
@@ -439,18 +460,19 @@ pub fn edge_edge_contact(
     }
 
     let (s, t) = segment_closest_params(a, b, c, d);
-    if s < EDGE_END_MARGIN
-        || s > 1. - EDGE_END_MARGIN
-        || t < EDGE_END_MARGIN
-        || t > 1. - EDGE_END_MARGIN
-    {
-        return None;
-    }
-
     let on1 = a + direction1 * s;
     let on2 = c + direction2 * t;
     let gap = on2 - on1;
     if gap.norm_squared() > tol_sq {
+        return None;
+    }
+
+    let along = perpendicular.normalize();
+    let on_an_end = s < EDGE_END_MARGIN
+        || s > 1. - EDGE_END_MARGIN
+        || t < EDGE_END_MARGIN
+        || t > 1. - EDGE_END_MARGIN;
+    if on_an_end && (gap - along * gap.dot(&along)).norm() > EDGE_END_STRAY * gap.norm() {
         return None;
     }
 
@@ -466,7 +488,6 @@ pub fn edge_edge_contact(
     // what guarantees it -- while `outward1`, a sum of unit normals, loses its
     // own only on an edge carrying two exactly opposing faces, a fin of no
     // thickness, which is square on everything and so falls out here too.
-    let along = perpendicular.normalize();
     let orientation = outward1
         .try_normalize(0.)
         .map_or(0., |outward| along.dot(&outward));
@@ -1166,7 +1187,7 @@ mod shared_tests {
     use na::vector;
 
     use crate::{
-        assert_vec_close,
+        assert_close, assert_vec_close,
         hybrid::collision::shared::{edge_edge_contact, CONTACT_TOLERANCE},
         types::Float,
     };
@@ -1184,6 +1205,28 @@ mod shared_tests {
     /// comparing two unnormalized vectors against a near-zero tolerance does --
     /// puts a downward normal on a patch that is holding the body up, and one
     /// of those against the correct ones is a weld. See `EDGE_OUTWARD_COSINE`.
+    #[test]
+    fn an_edge_ending_where_the_other_passes_is_a_contact_and_one_ending_short_is_not() {
+        let tol_sq = CONTACT_TOLERANCE * CONTACT_TOLERANCE;
+        // A rim of the first body along y, facing out along +x
+        let (a, b) = (vector![0., -1., 0.], vector![0., 1., 0.]);
+        let outward = vector![1., 0., 0.];
+        let gap = CONTACT_TOLERANCE / 2.;
+
+        // An edge of the second body rising from exactly the rim's height: the
+        // two lines come closest at its end, along their perpendicular
+        let (c, d) = (vector![gap, 0., 0.], vector![gap, 0., 1.]);
+        let found = edge_edge_contact((&a, &b), &outward, (&c, &d), tol_sq).unwrap();
+        assert_vec_close!(*found.contact.normal, vector![1., 0., 0.], 1e-9);
+        assert_close!(found.depth, -gap, 1e-12);
+
+        // The same edge stopping short of the rim's height: its end is only
+        // where a clamp put the closest point, and the perpendicular says
+        // nothing about the line between the two
+        let (c, d) = (vector![gap, 0., gap], vector![gap, 0., 1.]);
+        assert!(edge_edge_contact((&a, &b), &outward, (&c, &d), tol_sq).is_none());
+    }
+
     #[test]
     fn an_edge_facing_square_on_the_contact_direction_reports_no_contact() {
         let tol_sq = CONTACT_TOLERANCE * CONTACT_TOLERANCE;
