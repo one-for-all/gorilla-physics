@@ -44,6 +44,7 @@ pub mod articulated;
 pub mod builders;
 pub mod cloth;
 pub mod collision;
+mod cone_islands;
 pub mod cone_qp;
 pub mod control;
 pub mod deformable;
@@ -742,6 +743,9 @@ pub struct Hybrid {
     gravity_enabled: bool,
     friction_mu: Float,
     contact_model: ContactModel,
+    /// Whether `ContactModel::Cone` is solved densely, island by island --
+    /// see `set_dense_cone_solve`.
+    dense_cone_solve: bool,
 
     /// What each pair of meshes found near each other on the last step, for
     /// the next to start from -- see `mesh_mesh_collide_cached`. Keyed by the
@@ -784,6 +788,7 @@ impl Hybrid {
             gravity_enabled: true,
             friction_mu: 1.0,
             contact_model: ContactModel::Cone,
+            dense_cone_solve: false,
             mesh_pair_caches: HashMap::new(),
             solver,
             profile: StepProfile::new(),
@@ -798,6 +803,28 @@ impl Hybrid {
     /// Choose how contacts resist sliding. See `ContactModel`.
     pub fn set_contact_model(&mut self, model: ContactModel) {
         self.contact_model = model;
+    }
+
+    /// Solve [`ContactModel::Cone`]'s contacts by the dense interior point
+    /// method of [`cone_qp`] -- as `TwoPass` already is -- one island of
+    /// bodies at a time, instead of by Clarabel over the whole scene at once.
+    ///
+    /// It is the same problem by the same method, and on a robot of a few
+    /// dozen velocities it costs a quarter of what Clarabel does: Clarabel
+    /// builds, orders and factors a sparse system the size of every variable
+    /// and every row on every call, and refines each solve of it, where
+    /// `cone_qp` factors a dense system over the velocities alone. Splitting
+    /// the scene into islands -- bodies no row ties together, such as a robot
+    /// and a can it is not touching -- and dropping contacts stated twice
+    /// shrink it further. Each island is solved to a tighter stop than
+    /// Clarabel's default, since that is where Clarabel's whole-scene solve
+    /// lands in practice -- see `cone_islands::ISLAND_TOLERANCE`.
+    ///
+    /// The answer agrees with Clarabel's to within that, not to the last bit,
+    /// and a walking robot's path drifts by millimetres over seconds. So it is
+    /// opt-in: a scene tuned on Clarabel keeps it until it is checked on this.
+    pub fn set_dense_cone_solve(&mut self, dense: bool) {
+        self.dense_cone_solve = dense;
     }
 
     /// Tighten the contact solver's convergence tolerance.
@@ -1422,6 +1449,7 @@ impl Hybrid {
         let mut icol_arti = offset_articulated;
         for articulated in self.articulated.iter() {
             let dof = articulated.dof();
+            let dof_offsets = articulated.offsets();
 
             // First, handle relative range constraints
             for range_constaint in articulated.relative_range_constraints.iter() {
@@ -1445,7 +1473,6 @@ impl Hybrid {
                     assert_eq!(q.len(), 1);
                     q[0]
                 };
-                let dof_offsets = articulated.offsets();
                 let i_dof_body1: usize = dof_offsets[i_body1];
                 let i_dof_body2: usize = dof_offsets[i_body2];
                 if q1 <= q2 + range_constaint.min {
@@ -1474,7 +1501,6 @@ impl Hybrid {
                     assert_eq!(q.len(), 1);
                     q[0]
                 };
-                let dof_offsets = articulated.offsets();
                 let i_dof_body: usize = dof_offsets[i_body];
                 if q <= range_constaint.min {
                     let mut v_c = Matrix1xX::zeros(total_dof);
@@ -1538,6 +1564,40 @@ impl Hybrid {
             i += dof;
         }
 
+        // The Cone model island by island, when asked for -- see
+        // `set_dense_cone_solve`
+        let by_island = (self.contact_model == ContactModel::Cone && self.dense_cone_solve)
+            .then(|| {
+                let mut blocks: Vec<cone_islands::Block> = vec![];
+                let mut start = offset_articulated;
+                for len in self.articulated.iter().map(|a| a.dof()) {
+                    blocks.push(cone_islands::Block { start, len });
+                    start += len;
+                }
+                let mut start = offset_deformable;
+                for len in self.deformables.iter().map(|d| d.dof()) {
+                    blocks.push(cone_islands::Block { start, len });
+                    start += len;
+                }
+                let mut start = offset_cloth;
+                for len in self.cloths.iter().map(|c| c.dof()) {
+                    blocks.push(cone_islands::Block { start, len });
+                    start += len;
+                }
+                blocks.retain(|block| block.len > 0);
+                let whole = cone_islands::WholeProblem {
+                    M: &M,
+                    v_free: &v_free,
+                    contact_Js: &contact_Js,
+                    constraint_Js: &constraint_Js,
+                    vel_constraint_Js: &vel_constraint_Js,
+                    friction_joints: &friction_joints,
+                    dt,
+                    settings: self.solver.settings(),
+                };
+                cone_islands::solve(&whole, &blocks, &mut self.profile)
+            });
+
         // Solve convex optimization to resolve contact
         let dense = self.contact_model == ContactModel::TwoPass;
         let problem = VelocitySolve {
@@ -1564,6 +1624,7 @@ impl Hybrid {
             },
         };
         let v_sol = match self.contact_model {
+            ContactModel::Cone if by_island.is_some() => by_island.unwrap(),
             ContactModel::Cone => {
                 // Note: multiply by -1 to fit the second order cone formulation
                 let rows: Vec<Matrix1xX<Float>> = contact_Js

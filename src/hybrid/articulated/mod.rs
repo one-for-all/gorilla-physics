@@ -914,19 +914,19 @@ impl Articulated {
         for (i, joint) in self.joints.iter().enumerate() {
             let parent = self.parents[i];
             let pose = self.bodies[i].pose;
-            let mut joint = (*joint).clone();
-            match &mut joint {
-                Joint::FixedJoint(_) => {}
-                Joint::RevoluteJoint(j) => j.v = v[iv],
-                Joint::PrismaticJoint(j) => j.v = v[iv],
-                Joint::FloatingJoint(j) => {
-                    j.v = SpatialVector::new(
-                        vector![v[iv], v[iv + 1], v[iv + 2]],
-                        vector![v[iv + 3], v[iv + 4], v[iv + 5]],
-                    )
-                }
-            }
-            let joint_twist = joint.twist().transform(&pose);
+            // What `Joint::twist` gives with the joint's velocity set to its
+            // share of `v`, worked out in place: cloning the joint to set it
+            // copied its frames' names, two strings per joint per call.
+            let twist = match joint {
+                Joint::FixedJoint(_) => SpatialVector::zero(),
+                Joint::RevoluteJoint(j) => SpatialVector::angular(j.axis.scale(v[iv])),
+                Joint::PrismaticJoint(j) => SpatialVector::linear(j.axis.scale(v[iv])),
+                Joint::FloatingJoint(_) => SpatialVector::new(
+                    vector![v[iv], v[iv + 1], v[iv + 2]],
+                    vector![v[iv + 3], v[iv + 4], v[iv + 5]],
+                ),
+            };
+            let joint_twist = twist.transform(&pose);
             let body_twist = if parent == i {
                 joint_twist
             } else {
