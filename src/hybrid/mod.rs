@@ -239,9 +239,11 @@ fn body_body_contacts(
                     .map(Contact::flipped)
                     .collect()
             }
-            (Visual::Point(_point), Visual::Cuboid(_cuboid)) => {
-                // TODO: Point - cuboid collision detection
-                vec![]
+            // Found once the point is inside, and pushed out through the
+            // nearest face, as against a static cuboid; the normal already
+            // runs out of the cuboid
+            (Visual::Point(_point), Visual::Cuboid(cuboid)) => {
+                cuboid_point_collide(&iso2, cuboid, &collider_pos)
             }
             _ => {
                 // only handle the pairs above for now

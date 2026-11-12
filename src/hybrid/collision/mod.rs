@@ -340,6 +340,54 @@ mod collision_tests {
         assert_vec_close!(cuboid_v.angular, Vector3::<Float>::zeros(), 1e-6);
     }
 
+    /// A cuboid run into a point on another articulated stops at it and
+    /// carries it along, rather than passing over it
+    #[test]
+    fn articulated_point_cuboid_face() {
+        // Arrange
+        let mut state = Hybrid::empty();
+        state.disable_gravity();
+
+        let m = 1.0;
+        let point = Articulated::new_point_at("point", m, &Vector3::zeros());
+
+        let v = -2.0;
+        let w = 1.0;
+        let x_init = w;
+        let mut cuboid = Articulated::new_cube_at("cuboid", m, w, &vector![x_init, 0., 0.]);
+        cuboid.set_joint_v(
+            0,
+            JointVelocity::Spatial(SpatialVector::linear(vector![v, 0., 0.])),
+        );
+
+        state.add_articulated(point);
+        state.add_articulated(cuboid);
+
+        // Act
+        let final_time = 1.0;
+        let dt = 1e-3;
+        let num_steps = (final_time / dt) as usize;
+        for _s in 0..num_steps {
+            state.step(dt, &vec![]);
+        }
+
+        // Assert
+        // Perfectly inelastic: the two share the momentum, with the point at
+        // the cuboid's face, a step's travel inside it at most
+        let point_x = state.articulated[0].bodies[0].pose.translation.x;
+        let cuboid_x = state.articulated[1].bodies[0].pose.translation.x;
+        let face_x = cuboid_x - w / 2.;
+        assert!(point_x < -0.5, "point left behind at {point_x}");
+        assert!(
+            (point_x - face_x).abs() < -v * dt,
+            "point at {point_x}, face at {face_x}"
+        );
+        let point_v = state.articulated[0].body_twists()[0];
+        let cuboid_v = state.articulated[1].body_twists()[0];
+        assert_vec_close!(point_v.linear, vector![v / 2., 0., 0.], 1e-2);
+        assert_vec_close!(cuboid_v.linear, point_v.linear, 1e-2);
+    }
+
     /// One articulated: a base welded to the world and carrying nothing, and
     /// bodies on prismatic joints along x, each a sphere of radius `r` -- given
     /// as (name, parent, x along the parent, velocity). The base is body 0 and
