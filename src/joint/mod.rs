@@ -96,6 +96,7 @@ impl Joint {
     pub fn armature(&self) -> Float {
         match self {
             Joint::RevoluteJoint(joint) => joint.armature,
+            Joint::PrismaticJoint(joint) => joint.armature,
             _ => 0.,
         }
     }
@@ -105,7 +106,8 @@ impl Joint {
     pub fn with_armature(mut self, armature: Float) -> Self {
         match &mut self {
             Joint::RevoluteJoint(joint) => joint.armature = armature,
-            _ => panic!("armature is only supported on revolute joints"),
+            Joint::PrismaticJoint(joint) => joint.armature = armature,
+            _ => panic!("armature is only supported on single-dof joints"),
         }
         self
     }
@@ -115,11 +117,13 @@ impl Joint {
     pub fn dry_friction(&self) -> Float {
         match self {
             Joint::RevoluteJoint(joint) => joint.dry_friction,
+            Joint::PrismaticJoint(joint) => joint.dry_friction,
             _ => 0.,
         }
     }
 
-    /// Set the dry friction (in N*m) on this joint
+    /// Set the dry friction on this joint: N*m on a revolute joint, N on a
+    /// prismatic one
     pub fn with_dry_friction(mut self, friction: Float) -> Self {
         assert!(
             friction >= 0.,
@@ -128,7 +132,8 @@ impl Joint {
         );
         match &mut self {
             Joint::RevoluteJoint(joint) => joint.dry_friction = friction,
-            _ => panic!("dry friction is only supported on revolute joints"),
+            Joint::PrismaticJoint(joint) => joint.dry_friction = friction,
+            _ => panic!("dry friction is only supported on single-dof joints"),
         }
         self
     }

@@ -28,6 +28,16 @@ pub struct PrismaticJoint {
     q: Float,     // position of this joint
 
     pub spring: Option<JointSpring>,
+
+    /// Reflected inertia of the drivetrain driving this joint, as a mass along
+    /// the axis: a motor's rotor seen through a lead screw (J (2 pi / lead)^2).
+    /// As on a revolute joint it accelerates with the joint but exerts no
+    /// wrench on any body, so it adds to the joint's own diagonal of the mass
+    /// matrix -- and, being no body, it has no weight.
+    pub armature: Float,
+
+    /// Max dry friction force that resists the motion of this joint, in N.
+    pub dry_friction: Float,
 }
 
 impl PrismaticJoint {
@@ -39,6 +49,8 @@ impl PrismaticJoint {
             v: 0.,
             q: 0.,
             spring: None,
+            armature: 0.,
+            dry_friction: 0.,
         }
     }
 
@@ -54,6 +66,8 @@ impl PrismaticJoint {
             v: 0.,
             q: 0.,
             spring: Some(spring),
+            armature: 0.,
+            dry_friction: 0.,
         }
     }
 

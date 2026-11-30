@@ -2234,6 +2234,42 @@ mod hybrid_tests {
         assert!(slipping.articulated[0].q()[0].abs() > 0.1);
     }
 
+    /// A prismatic joint's armature is mass along its axis with no weight: a
+    /// slider falling on one accelerates at g m / (m + armature), and its dry
+    /// friction, in newtons, holds it once it is more than the weight.
+    #[test]
+    fn prismatic_armature_slows_a_fall_and_friction_stops_it() {
+        // Arrange
+        let m = 0.5;
+        let armature = 1.5;
+        let frame = "slider";
+        let build = |friction: Float| {
+            let mut state = Hybrid::empty();
+            let body = Rigid::new_sphere(m, 0.02, frame);
+            let joint =
+                Joint::new_prismatic(Transform3D::identity(frame, WORLD_FRAME), Vector3::z_axis())
+                    .with_armature(armature)
+                    .with_dry_friction(friction);
+            state.add_articulated(Articulated::new(vec![body], vec![joint]));
+            state
+        };
+        let mut falling = build(0.);
+        let mut held = build(1.5 * m * GRAVITY);
+
+        // Act
+        let final_time = 0.2;
+        let dt = 1e-3;
+        for _s in 0..(final_time / dt) as usize {
+            falling.step(dt, &vec![]);
+            held.step(dt, &vec![]);
+        }
+
+        // Assert
+        let a = GRAVITY * m / (m + armature);
+        assert_close!(falling.articulated[0].v()[0], -a * final_time, 1e-6);
+        assert_close!(held.articulated[0].q()[0], 0., 1e-6);
+    }
+
     /// A body whose visual asks for no friction at all slides along the ground
     /// instead of being pinned to the spot.
     ///
