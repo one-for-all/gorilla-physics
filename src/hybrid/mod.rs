@@ -914,6 +914,14 @@ impl Hybrid {
         }
         self.profile.mark(Phase::Kinematics);
 
+        // Let each controller simulate the step it is about to be asked for a
+        // torque over, from the state the step starts in.
+        for (controller, articulated) in izip!(self.controllers.iter_mut(), self.articulated.iter())
+        {
+            controller.advance(dt, articulated);
+        }
+        self.profile.mark(Phase::Board);
+
         // Compute controller torques
         let taus: Vec<DVector<Float>> = izip!(self.controllers.iter_mut(), self.articulated.iter())
             .map(|(c, a)| c.control(a, input))

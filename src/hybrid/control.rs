@@ -17,6 +17,21 @@ pub trait ArticulatedController {
         0.
     }
 
+    /// Run whatever the controller simulates over the coming step of `dt`, from
+    /// the state the articulated starts it in -- called before [`control`] is
+    /// asked for that step's torque.
+    ///
+    /// For a controller whose torque comes out of what it simulates: a board
+    /// whose firmware switches a motor's drive, say. Done here, the torque
+    /// `control` returns is the one produced over the very step it is applied
+    /// across. Done in [`step`] -- which runs after `control` -- it only reaches
+    /// the torque a step later, and a fast control loop closed through the
+    /// physics sees that step as delay.
+    ///
+    /// [`control`]: Self::control
+    /// [`step`]: Self::step
+    fn advance(&mut self, _dt: Float, _articulated: &Articulated) {}
+
     fn step(&mut self, _dt: Float, _articulated: &Articulated) {}
 
     fn control(&mut self, articulated: &Articulated, input: &Vec<Float>) -> DVector<Float>;
