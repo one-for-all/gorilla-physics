@@ -159,6 +159,11 @@ pub struct CameraFrameRequest {
     /// Whether the sensor reverses the order of its scan lines before they
     /// reach the board. The host must apply this before supplying pixels.
     pub vertical_flip: bool,
+    /// How wide the picture is, in degrees across, when the sensor streams a
+    /// crop of its lens's view rather than all of it (a USB webcam at a small
+    /// size). The host renders the frame at this. `None`: the lens's own view,
+    /// at the frame's shape.
+    pub field_of_view: Option<Float>,
 }
 
 /// How the frame's pixels go on the wire.

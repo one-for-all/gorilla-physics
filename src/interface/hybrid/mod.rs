@@ -222,9 +222,11 @@ impl InterfaceHybrid {
     }
 
     /// What camera `camera` on the board running articulated `i` wants drawn
-    /// for it: `[format, width, height, fps, vertical_flip]`, or empty while
-    /// it wants nothing. Format is 1 for JPEG, 2 for RGB565, 3 for grayscale;
-    /// `vertical_flip` is 1 when the sensor reverses scan lines.
+    /// for it: `[format, width, height, fps, vertical_flip, field_of_view]`,
+    /// or empty while it wants nothing. Format is 1 for JPEG, 2 for RGB565, 3
+    /// for grayscale; `vertical_flip` is 1 when the sensor reverses scan lines;
+    /// `field_of_view` is how wide the frame is, in thousandths of a degree
+    /// across, or 0 for the lens's own view.
     ///
     /// Polled, like `hardware_warning_at`: what a sensor is configured to
     /// produce is the running firmware's doing, and changes when it calls
@@ -244,6 +246,9 @@ impl InterfaceHybrid {
                     request.height,
                     request.fps as u32,
                     request.vertical_flip as u32,
+                    request
+                        .field_of_view
+                        .map_or(0, |degrees| (degrees * 1000.).round() as u32),
                 ]
             }
             None => vec![],
