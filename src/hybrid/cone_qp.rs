@@ -1230,7 +1230,7 @@ mod tests {
             let mut local_coef = vec![];
             let mut local_cost = vec![];
             let mut blocks = vec![];
-            let mut push = |cone, len, local, blocks: &mut Vec<Block>| {
+            let push = |cone, len, local, blocks: &mut Vec<Block>| {
                 let start = blocks.last().map_or(0, |b: &Block| b.start + b.len);
                 blocks.push(Block {
                     cone,

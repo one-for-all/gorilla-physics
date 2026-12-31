@@ -1,4 +1,4 @@
-use na::{vector, zero, UnitQuaternion, UnitVector3, Vector3};
+use na::{vector, zero, UnitQuaternion};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
     },
     flog,
     interface::InterfaceMechanismState,
-    joint::{Joint, JointPosition, JointVelocity},
+    joint::JointPosition,
     spatial::pose::Pose,
     PI,
 };
@@ -81,7 +81,7 @@ pub async fn createLeg() -> InterfaceMechanismState {
 
     // Set the height so that foot is at origin
     let foot_pos = state.poses().last().unwrap().translation;
-    let foot_height = foot_pos.z;
+    let _foot_height = foot_pos.z;
     flog!("foot init y: {}", foot_pos.y);
     state.set_joint_q(
         1,

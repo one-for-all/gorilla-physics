@@ -6,7 +6,7 @@ use crate::{
     types::Float,
     PI,
 };
-use na::{Isometry, Isometry3, Translation3, UnitQuaternion, Vector3};
+use na::{Isometry3, Translation3, UnitQuaternion, Vector3};
 use nalgebra::{Matrix3, UnitVector3, Vector};
 use urdf_rs::Robot;
 

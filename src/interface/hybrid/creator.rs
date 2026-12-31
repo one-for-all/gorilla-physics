@@ -1,15 +1,10 @@
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::hybrid::articulated::Articulated;
-use crate::hybrid::builders::{
-    build_parallel_bar, build_parallel_bar_with_range_constraint, build_range_constrained_joint,
-};
-use crate::hybrid::{Hybrid, Rigid};
-use crate::joint::Joint;
-use crate::spatial::transform::Transform3D;
-use crate::WORLD_FRAME;
+use crate::hybrid::builders::build_parallel_bar_with_range_constraint;
+use crate::hybrid::Hybrid;
 use crate::{hybrid::builders::import_static_body, interface::hybrid::InterfaceHybrid};
-use na::{vector, Vector3};
+use na::vector;
 
 #[wasm_bindgen]
 pub async fn createDesktop() -> InterfaceHybrid {

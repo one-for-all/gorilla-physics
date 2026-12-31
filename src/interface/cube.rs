@@ -4,7 +4,6 @@ use crate::joint::JointPosition;
 use crate::joint::JointVelocity;
 use crate::spatial::pose::Pose;
 use crate::spatial::spatial_vector::SpatialVector;
-use crate::PI;
 use na::UnitQuaternion;
 use na::Vector3;
 use nalgebra::vector;

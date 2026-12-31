@@ -170,7 +170,7 @@ pub struct InterfaceMechanismState {
 impl InterfaceMechanismState {
     /// Get the poses of each body in the system
     pub fn poses(&mut self) -> FloatArray {
-        let njoints = self.inner.treejointids.len();
+        let _njoints = self.inner.treejointids.len();
 
         let bodies_to_root = self.inner.get_bodies_to_root();
 

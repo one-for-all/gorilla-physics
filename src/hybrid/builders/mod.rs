@@ -3,6 +3,8 @@ use rand::Rng;
 
 #[cfg(any(target_arch = "wasm32", rust_analyzer))]
 use crate::interface::util::read_web_file;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::util::read_file;
 use crate::{
     collision::halfspace::HalfSpace,
     hybrid::{
@@ -17,7 +19,6 @@ use crate::{
     },
     spatial::transform::Transform3D,
     types::Float,
-    util::read_file,
     PI, WORLD_FRAME,
 };
 

@@ -2,6 +2,8 @@
 name = "gorilla-physics"
 version = "0.1.0"
 edition = "2021"
+# The examples are listed below as binaries, for `cargo run --bin`
+autoexamples = false
 
 [lib]
 name = "gorilla_physics"

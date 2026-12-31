@@ -223,8 +223,9 @@ pub fn console_log(message: &str) {
 #[macro_export]
 macro_rules! flog {
     ($($t:tt)*) => {
-        #[cfg(debug_assertions)]
-        {
+        // Compiled in every build, so that a value only ever logged still counts
+        // as used, but only runs in a debug one
+        if cfg!(debug_assertions) {
             #[cfg(target_arch = "wasm32")]
             {
                 use web_sys::console;

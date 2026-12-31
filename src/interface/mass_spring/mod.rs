@@ -5,7 +5,7 @@ use web_sys::js_sys::{Float32Array, Uint32Array};
 use crate::{
     mass_spring::MassSpring,
     toJsFloat32Array,
-    types::{Float, FloatArray},
+    types::Float,
 };
 
 #[wasm_bindgen]

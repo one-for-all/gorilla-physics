@@ -1,4 +1,4 @@
-use na::{vector, DVector, UnitQuaternion, UnitVector3, Vector, Vector3};
+use na::{vector, UnitQuaternion, UnitVector3, Vector, Vector3};
 use wasm_bindgen::prelude::wasm_bindgen;
 use web_sys::js_sys::{Float32Array, Uint32Array};
 
@@ -6,7 +6,7 @@ use crate::{
     builders::cloth_builder::build_cloth,
     collision::halfspace::HalfSpace,
     fem::cloth::Cloth,
-    types::{Float, FloatArray},
+    types::Float,
     PI,
 };
 
@@ -72,7 +72,7 @@ pub async fn createCloth() -> InterfaceCloth {
         [3, 5, 4]
         // [0, 2, 1]
     ];
-    let mut cloth = Cloth::new(vertices, triangles);
+    let _cloth = Cloth::new(vertices, triangles);
     // cloth.q[2 * 3 + 2] = -1.01;
     // cloth.q[3 * 3 + 2] = -1.01;
 

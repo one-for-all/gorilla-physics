@@ -4,7 +4,7 @@ use web_sys::js_sys::{Float32Array, Uint32Array};
 
 use crate::hybrid::articulated::Articulated;
 use crate::hybrid::builders::{build_cube_frenzy, build_gripper_cube, build_teddy};
-use crate::hybrid::control::{ArticulatedController, NetEvent, NetRequest, NullArticulatedController};
+use crate::hybrid::control::{NetEvent, NetRequest};
 use crate::hybrid::profile::PHASE_NAMES;
 use crate::hybrid::{visual::Visual, Deformable, Rigid};
 use crate::interface::util::read_web_file;
@@ -13,7 +13,7 @@ use crate::na::vector;
 use crate::spatial::spatial_vector::SpatialVector;
 use crate::spatial::transform::Transform3D;
 use crate::types::Float;
-use crate::{flog, WORLD_FRAME};
+use crate::WORLD_FRAME;
 use crate::{hybrid::Hybrid, spatial::pose::Pose, toJsFloat32Array, toJsUint32Array};
 
 pub mod creator;
