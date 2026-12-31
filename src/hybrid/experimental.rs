@@ -168,12 +168,12 @@ impl Hybrid {
         let b = vec![0.; g.nrows()];
         let cones: Vec<SupportedConeT<Float>> = vec![SecondOrderConeT(3); Js.len()];
 
-        self.solver =
-            DefaultSolver::new(&P, &q, &A, &b, &cones, self.solver.settings().clone()).unwrap();
+        let mut solver =
+            DefaultSolver::new(&P, &q, &A, &b, &cones, self.solver_settings.clone()).unwrap();
 
         let lambda_sol = if Js.len() > 0 {
-            self.solver.solve();
-            let sol = DVector::from(self.solver.solution.x.clone());
+            solver.solve();
+            let sol = DVector::from(solver.solution.x.clone());
             sol
         } else {
             DVector::zeros(0)
@@ -301,12 +301,12 @@ impl Hybrid {
             let b = vec![0.; Js.len() * 3];
             let cones: Vec<SupportedConeT<Float>> = vec![SecondOrderConeT(3); Js.len()];
 
-            self.solver =
-                DefaultSolver::new(&P, &q, &A, &b, &cones, self.solver.settings().clone()).unwrap();
+            let mut solver =
+                DefaultSolver::new(&P, &q, &A, &b, &cones, self.solver_settings.clone()).unwrap();
 
             let v_sol = if dof > 0 {
-                self.solver.solve();
-                DVector::from(self.solver.solution.x.clone())
+                solver.solve();
+                DVector::from(solver.solution.x.clone())
             } else {
                 DVector::zeros(0)
             };

@@ -23,10 +23,18 @@
 //!
 //! [`Hybrid::set_dense_cone_solve`]: super::Hybrid::set_dense_cone_solve
 
-use clarabel::solver::{DefaultSettings, SupportedConeT::SecondOrderConeT};
-use na::{DMatrix, DVector, Matrix1xX, Matrix3xX};
+use std::ops::Range;
 
-use super::{profile::StepProfile, VelocitySolve, NULL_SPACE_EIGENVALUE};
+use clarabel::solver::{DefaultSettings, SupportedConeT::SecondOrderConeT};
+use na::{DMatrix, DVector, Matrix1xX};
+
+use super::{
+    contacts::ContactRow,
+    joint_rows::JointRows,
+    profile::StepProfile,
+    velocity::VelocityLayout,
+    velocity_solve::{VelocitySolve, NULL_SPACE_EIGENVALUE},
+};
 use crate::types::Float;
 
 /// How far each island is solved: the duality gap, absolute and relative, and
@@ -59,23 +67,12 @@ fn converged(settings: &DefaultSettings<Float>) -> DefaultSettings<Float> {
 /// this.
 const SAME_CONTACT: Float = 1e-12;
 
-/// The columns of the stacked velocity one body owns: an articulated, a
-/// deformable or a cloth.
-pub(super) struct Block {
-    pub start: usize,
-    pub len: usize,
-}
-
 /// What [`solve`] needs of the step, over the whole stacked velocity.
 pub(super) struct WholeProblem<'a> {
     pub M: &'a DMatrix<Float>,
     pub v_free: &'a DVector<Float>,
-    /// Each contact's jacobian in its own frame, its friction coefficient and
-    /// the gap it may close this step
-    pub contact_Js: &'a [(Matrix3xX<Float>, Float, Float)],
-    pub constraint_Js: &'a [DMatrix<Float>],
-    pub vel_constraint_Js: &'a [Matrix1xX<Float>],
-    pub friction_joints: &'a [(usize, Float)],
+    pub contacts: &'a [ContactRow],
+    pub joints: &'a JointRows,
     pub dt: Float,
     pub settings: &'a DefaultSettings<Float>,
 }
@@ -84,41 +81,42 @@ pub(super) struct WholeProblem<'a> {
 /// `ContactModel::Cone` solves it, solved island by island.
 pub(super) fn solve(
     whole: &WholeProblem,
-    blocks: &[Block],
+    layout: &VelocityLayout,
     profile: &mut StepProfile,
 ) -> DVector<Float> {
     let total_dof = whole.M.nrows();
     let mut v = DVector::zeros(total_dof);
-    if blocks.is_empty() || total_dof == 0 {
+    // The columns of the stacked velocity each body owns: an articulated, a
+    // deformable or a cloth
+    let blocks: Vec<&Range<usize>> = layout.all().filter(|block| !block.is_empty()).collect();
+    if blocks.is_empty() {
         return v;
     }
     let settings = converged(whole.settings);
 
-    let mut block_of = vec![0; total_dof];
-    for (b, block) in blocks.iter().enumerate() {
-        block_of[block.start..block.start + block.len].fill(b);
-    }
     // The bodies a row reads, by whether a column is non-zero in it
     let touched = |nonzero: &dyn Fn(usize) -> bool| -> Vec<usize> {
         blocks
             .iter()
             .enumerate()
-            .filter(|(_, block)| (block.start..block.start + block.len).any(nonzero))
+            .filter(|(_, block)| (block.start..block.end).any(nonzero))
             .map(|(b, _)| b)
             .collect()
     };
     let contact_blocks: Vec<Vec<usize>> = whole
-        .contact_Js
+        .contacts
         .iter()
-        .map(|(J, _, _)| touched(&|c| J.column(c).iter().any(|&x| x != 0.)))
+        .map(|ContactRow { J, .. }| touched(&|c| J.column(c).iter().any(|&x| x != 0.)))
         .collect();
     let constraint_blocks: Vec<Vec<usize>> = whole
-        .constraint_Js
+        .joints
+        .held
         .iter()
         .map(|J| touched(&|c| J.column(c).iter().any(|&x| x != 0.)))
         .collect();
     let vel_blocks: Vec<Vec<usize>> = whole
-        .vel_constraint_Js
+        .joints
+        .limits
         .iter()
         .map(|row| touched(&|c| row[c] != 0.))
         .collect();
@@ -166,7 +164,7 @@ pub(super) fn solve(
             .iter()
             .enumerate()
             .filter(|(b, _)| island_of_block[*b] == island)
-            .flat_map(|(_, block)| block.start..block.start + block.len)
+            .flat_map(|(_, block)| block.start..block.end)
             .collect();
         let n = cols.len();
         let mut local = vec![usize::MAX; total_dof];
@@ -182,7 +180,7 @@ pub(super) fn solve(
         // in the second order cone, with the gap the normal may close
         let mut rows: Vec<Matrix1xX<Float>> = vec![];
         let mut offsets: Vec<Float> = vec![];
-        for ((J, mu, gap), group) in whole.contact_Js.iter().zip(contact_blocks.iter()) {
+        for (ContactRow { J, mu, gap }, group) in whole.contacts.iter().zip(contact_blocks.iter()) {
             if island_of(group) != island {
                 continue;
             }
@@ -208,21 +206,24 @@ pub(super) fn solve(
             offsets.extend(offset);
         }
         let constraint_Js: Vec<DMatrix<Float>> = whole
-            .constraint_Js
+            .joints
+        .held
             .iter()
             .zip(constraint_blocks.iter())
             .filter(|(_, group)| island_of(group) == island)
             .map(|(J, _)| DMatrix::from_fn(J.nrows(), n, |r, i| J[(r, cols[i])]))
             .collect();
         let vel_constraint_Js: Vec<Matrix1xX<Float>> = whole
-            .vel_constraint_Js
+            .joints
+        .limits
             .iter()
             .zip(vel_blocks.iter())
             .filter(|(_, group)| island_of(group) == island)
             .map(|(row, _)| row_over(&|c| row[c]))
             .collect();
         let friction_joints: Vec<(usize, Float)> = whole
-            .friction_joints
+            .joints
+            .friction
             .iter()
             .filter(|(c, _)| local[*c] != usize::MAX)
             .map(|&(c, friction)| (local[c], friction))
@@ -301,7 +302,7 @@ mod tests {
     use na::DMatrix;
 
     use super::null_space;
-    use crate::hybrid::equality_null_space;
+    use crate::hybrid::velocity_solve::equality_null_space;
 
     /// The projector onto a null space, which is the same whatever basis it
     /// was handed over in.
