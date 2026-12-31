@@ -117,6 +117,9 @@ pub(super) struct VelocitySolve<'a> {
     pub settings: DefaultSettings<Float>,
     /// Whether to solve by [`cone_qp`] first -- see [`VelocitySolve::solve`]
     pub dense: bool,
+    /// Whether to guess what each constraint does before that -- see
+    /// [`ConeQp::solve_by_guess`]
+    pub direct: bool,
     /// What [`equality_null_space`] makes of `constraint_Js`, when `dense` is
     /// going to want it. Held rather than taken in `solve_dense`, which runs
     /// several times a step over the same rows.
@@ -374,7 +377,12 @@ impl VelocitySolve<'_> {
         };
         profile.mark(Phase::Assemble);
 
-        let solution = qp.solve(&tolerances);
+        let guessed = if self.direct {
+            qp.solve_by_guess()
+        } else {
+            None
+        };
+        let solution = guessed.or_else(|| qp.solve(&tolerances));
         profile.mark(Phase::Solve);
         let solution = solution?;
         let v = match free {

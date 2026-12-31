@@ -25,6 +25,7 @@ pub use deformable::Deformable;
 pub use rigid::Rigid;
 pub use velocity_solve::ContactModel;
 
+mod active_set;
 pub mod articulated;
 pub mod builders;
 pub mod cloth;
@@ -61,6 +62,9 @@ pub struct Hybrid {
     /// Whether `ContactModel::Cone` is solved densely, island by island --
     /// see `set_dense_cone_solve`.
     dense_cone_solve: bool,
+    /// Whether `ContactModel::TwoPass` first tries to solve outright -- see
+    /// `set_direct_solve`.
+    direct_solve: bool,
 
     /// What each pair of meshes found near each other on the last step, for
     /// the next to start from -- see `mesh_mesh_collide_cached`. Keyed by the
@@ -99,6 +103,7 @@ impl Hybrid {
             friction_mu: 1.0,
             contact_model: ContactModel::Cone,
             dense_cone_solve: false,
+            direct_solve: false,
             mesh_pair_caches: HashMap::new(),
             solver_settings,
             profile: StepProfile::new(),
@@ -135,6 +140,20 @@ impl Hybrid {
     /// opt-in: a scene tuned on Clarabel keeps it until it is checked on this.
     pub fn set_dense_cone_solve(&mut self, dense: bool) {
         self.dense_cone_solve = dense;
+    }
+
+    /// Have [`ContactModel::TwoPass`] guess what each contact and joint is
+    /// doing and solve outright, before turning to the interior point method --
+    /// see [`active_set`].
+    ///
+    /// On a robot rolling on two wheels, or sitting on the floor, nearly every
+    /// step is settled this way, at a fraction of the cost and more exactly: the
+    /// answer is right to rounding, where the interior point method stops at the
+    /// tolerance set. So the two differ by about that tolerance each step, and a
+    /// scene that magnifies small differences ends up elsewhere. It is opt-in
+    /// for that reason, as [`Hybrid::set_dense_cone_solve`] is.
+    pub fn set_direct_solve(&mut self, direct: bool) {
+        self.direct_solve = direct;
     }
 
     /// Tighten the contact solver's convergence tolerance.
@@ -341,6 +360,7 @@ impl Hybrid {
             dt,
             settings: self.solver_settings.clone(),
             dense,
+            direct: self.direct_solve,
             free: if dense {
                 equality_null_space(&joints.held, layout.total)
             } else {

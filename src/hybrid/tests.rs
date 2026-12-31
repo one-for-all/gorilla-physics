@@ -670,9 +670,10 @@ fn a_skid_steer_turning_on_the_spot_keeps_its_wheels_on_the_ground() {
     let wheelbase = 0.152;
     let track = 0.128;
     let r = 0.0215;
-    let turn = |model: ContactModel| {
+    let turn = |model: ContactModel, direct: bool| {
         let mut state = Hybrid::empty();
         state.set_contact_model(model);
+        state.set_direct_solve(direct);
         state.set_solver_tolerance(1e-10); // the page's own
         state.add_halfspace(HalfSpace::new(Vector3::z_axis(), 0.));
 
@@ -738,14 +739,18 @@ fn a_skid_steer_turning_on_the_spot_keeps_its_wheels_on_the_ground() {
     // Assert - it turned right, the way the wheels drive it -- left side
     // forward is clockwise seen from above -- with no wheel ever leaving
     // the ground
-    let (yaw, lifted) = turn(ContactModel::TwoPass);
+    let (yaw, lifted) = turn(ContactModel::TwoPass, false);
     assert!(yaw < -0.25, "turned {yaw} rad");
+    assert!(lifted < 1e-6, "lifted {lifted} m");
+    // Assert - the same when it is solved outright
+    let (yaw_direct, lifted) = turn(ContactModel::TwoPass, true);
+    assert_close!(yaw_direct, yaw, 1e-5);
     assert!(lifted < 1e-6, "lifted {lifted} m");
     // Assert - while under the cone the same robot comes off the ground.
     // It also barely turns -- a tenth of the angle -- since every
     // sideways scrub has to be paid for by lifting the whole robot, which
     // in the mass matrix's terms costs more than braking the wheels does.
-    let (yaw_cone, lifted) = turn(ContactModel::Cone);
+    let (yaw_cone, lifted) = turn(ContactModel::Cone, false);
     assert!(lifted > 1e-6, "lifted {lifted} m");
     assert!(yaw_cone.abs() < yaw.abs() / 5., "turned {yaw_cone} rad");
 }

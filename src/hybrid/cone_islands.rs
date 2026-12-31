@@ -238,6 +238,7 @@ pub(super) fn solve(
             dt: whole.dt,
             settings: settings.clone(),
             dense: true,
+            direct: false,
             free: null_space(&constraint_Js, n),
         };
         let cones = vec![SecondOrderConeT(3); rows.len() / 3];
