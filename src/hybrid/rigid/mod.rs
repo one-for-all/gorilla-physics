@@ -1,5 +1,5 @@
 use itertools::izip;
-use na::{dvector, vector, DMatrix, DVector, Isometry3, Matrix3, UnitVector3, Vector3};
+use na::{dvector, vector, DVector, Isometry3, Matrix3, UnitVector3, Vector3};
 
 use crate::{
     collision::{
@@ -17,6 +17,7 @@ use crate::{
     inertia::SpatialInertia,
     spatial::{pose::Pose, spatial_vector::SpatialVector},
     types::Float,
+    util::mul_inertia,
     GRAVITY, WORLD_FRAME,
 };
 
@@ -38,30 +39,66 @@ pub struct Rigid {
     )>,
 }
 
-impl Rigid {
-    /// Assuming self.inertia is in body frame, return the inertia expressed in world frame
-    pub fn inertia_in_world_frame(&self) -> SpatialInertia {
-        let R = self.pose.rotation.to_rotation_matrix();
-        let p = self.pose.translation;
+/// A body's spatial inertia in world frame: a [`SpatialInertia`] without the name
+/// of its frame, which a step would otherwise copy for every body.
+#[derive(Clone, Copy)]
+pub(super) struct WorldInertia {
+    pub moment: Matrix3<Float>,
+    pub cross_part: Vector3<Float>,
+    pub mass: Float,
+}
 
-        let inertia = &self.inertia;
+impl WorldInertia {
+    pub fn of(body: &Rigid) -> Self {
+        let R = body.pose.rotation.to_rotation_matrix();
+        let p = body.pose.translation;
+
+        let inertia = &body.inertia;
         let J = inertia.moment;
         let mc = inertia.cross_part;
         let m = inertia.mass;
 
         let Rmc = R * mc;
         let mp = m * p;
-        let mcnew = Rmc + mp;
         let X = Rmc * p.transpose();
         let Y = X + X.transpose() + mp * p.transpose();
-        let Jnew = R * J * R.transpose() - Y + Y.trace() * DMatrix::identity(Y.nrows(), Y.ncols());
-
-        SpatialInertia {
-            frame: WORLD_FRAME.to_string(),
-            moment: Jnew,
-            cross_part: mcnew,
+        Self {
+            moment: R * J * R.transpose() - Y + Y.trace() * Matrix3::identity(),
+            cross_part: Rmc + mp,
             mass: m,
         }
+    }
+
+    /// The momentum of a body with this inertia moving at `twist`, or the wrench
+    /// that accelerates it by it
+    pub fn mul(&self, twist: &SpatialVector) -> SpatialVector {
+        let (angular, linear) = mul_inertia(
+            &self.moment,
+            &self.cross_part,
+            self.mass,
+            &twist.angular,
+            &twist.linear,
+        );
+        SpatialVector::new(angular, linear)
+    }
+
+    /// Take on what `other` weighs as well
+    pub fn add(&mut self, other: &WorldInertia) {
+        self.moment += other.moment;
+        self.cross_part += other.cross_part;
+        self.mass += other.mass;
+    }
+}
+
+impl Rigid {
+    /// Assuming self.inertia is in body frame, return the inertia expressed in world frame
+    pub fn inertia_in_world_frame(&self) -> SpatialInertia {
+        let WorldInertia {
+            moment,
+            cross_part,
+            mass,
+        } = WorldInertia::of(self);
+        SpatialInertia::new(moment, cross_part, mass, WORLD_FRAME)
     }
 
     pub fn new(inertia: SpatialInertia) -> Self {

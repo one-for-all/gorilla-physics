@@ -7,22 +7,17 @@ use crate::{
     collision::{bvh::Bvh, halfspace::HalfSpace},
     hybrid::{
         collision::{Aabb, CONTACT_TOLERANCE, HALFSPACE_CONTACT_TOLERANCE},
-        rigid::Rigid,
+        rigid::{Rigid, WorldInertia},
         visual::Visual,
     },
-    inertia::SpatialInertia,
     joint::{
         constraint::{Constraint, RangeConstraint, RelativeRangeConstraint},
         Joint, JointPosition, JointVelocity,
     },
-    spatial::{
-        geometric_jacobian::{Momentum, MotionSubspace},
-        pose::Pose,
-        spatial_vector::SpatialVector,
-    },
+    spatial::{pose::Pose, spatial_vector::SpatialVector},
     types::Float,
     util::{
-        inertia_mul, quaternion_derivative, spatial_force_cross, spatial_motion_cross,
+        quaternion_derivative, spatial_force_cross, spatial_motion_cross,
         spatial_to_linear_velocity, spatial_vector_transform_multiplier,
     },
     GRAVITY, WORLD_FRAME,
@@ -94,7 +89,13 @@ pub struct Articulated {
 
     pub show_visual: bool,
 
-    jacobians: Vec<Matrix6xX<Float>>, // Jacobian from each joint v to body spatial twist expressed in world frame
+    /// What a unit of each velocity, joint after joint, adds to the spatial
+    /// twist of the bodies past its joint, in world frame. Up to date as of the
+    /// last [`Articulated::update_jacobians`].
+    motion_subspaces: Vec<SpatialVector>,
+    /// Each body's inertia in world frame, as of the last
+    /// [`Articulated::update_mass_matrix`]
+    world_inertias: Vec<WorldInertia>,
     pub mass_matrix: DMatrix<Float>,
 
     pub constraints: Vec<Constraint>, // Joint constraints for kinematic loops
@@ -255,7 +256,8 @@ impl Articulated {
             joints: joints,
             parents: parents,
             show_visual: true,
-            jacobians: vec![],
+            motion_subspaces: vec![],
+            world_inertias: vec![],
             mass_matrix: DMatrix::<Float>::zeros(0, 0),
             constraints: vec![],
             closure_pairs: vec![],
@@ -703,6 +705,10 @@ impl Articulated {
         }
     }
 
+    /// The velocities a step ahead if nothing touched it or held it.
+    ///
+    /// [`Articulated::update_jacobians`] and [`Articulated::update_mass_matrix`]
+    /// have to have been called since the pose last changed.
     pub fn free_velocity(
         &self,
         dt: Float,
@@ -734,12 +740,11 @@ impl Articulated {
         // Compute the required wrench on each body to achieve the bias accelerations, through Newton-Euler equation
         // ref: equation (5.9) in Featherstone
         let mut wrenches: Vec<SpatialVector> = vec![];
-        for (body, accel) in izip!(self.bodies.iter(), bias_accels.iter()) {
-            let I = body.inertia_in_world_frame();
+        for (body, I, accel) in izip!(&self.bodies, &self.world_inertias, &bias_accels) {
             let v = body.twist;
 
-            let Ia = inertia_mul(&I, accel);
-            let Iv = inertia_mul(&I, &v);
+            let Ia = I.mul(accel);
+            let Iv = I.mul(&v);
             let vIv = spatial_force_cross(&v, &Iv);
 
             wrenches.push(Ia + vIv);
@@ -755,19 +760,14 @@ impl Articulated {
             }
         }
 
-        // Compute and store motion subspaces, expressed in world frame
-        let motion_subspaces: Vec<MotionSubspace> = izip!(self.joints.iter(), self.bodies.iter())
-            .map(|(j, b)| j.motion_subspace().as_s().transform(&b.pose))
-            .collect();
-
         // Compute the torques exerted by each joint
-        let mut torques: Vec<Float> = vec![];
-        for (wrench, motion_subspace) in izip!(wrenches.iter(), motion_subspaces.iter()) {
-            let torque: DVector<Float> = motion_subspace.angular.tr_mul(&wrench.angular)
-                + motion_subspace.linear.tr_mul(&wrench.linear);
-            torques.extend(torque.iter());
+        let mut c = DVector::zeros(self.motion_subspaces.len()); // dynamics bias
+        let mut subspaces = self.motion_subspaces.iter().enumerate();
+        for (joint, wrench) in izip!(&self.joints, &wrenches) {
+            for (k, S) in subspaces.by_ref().take(joint.dof()) {
+                c[k] = S.angular.dot(&wrench.angular) + S.linear.dot(&wrench.linear);
+            }
         }
-        let c = DVector::from_vec(torques); // dynamics bias
 
         // Solve for velocity
         let total_tau = tau + self.applied_generalized_force(dt) - c;
@@ -829,82 +829,63 @@ impl Articulated {
         self.total_jacobian_to_body(applied.body).transpose() * wrench
     }
 
+    /// Work out the mass matrix at the pose it is in, by the composite rigid
+    /// body algorithm. [`Articulated::update_jacobians`] has to have been called
+    /// since the pose last changed.
     pub fn update_mass_matrix(&mut self) {
-        // Compute and store motion subspaces, expressed in world frame
-        let motion_subspaces: Vec<MotionSubspace> = izip!(self.joints.iter(), self.bodies.iter())
-            .map(|(j, b)| j.motion_subspace().as_s().transform(&b.pose))
-            .collect();
-
-        // Compute mass matrix
-        let dof = self.dof();
-        // compute inertias of each body, expressed in world frame
-        let mut inertias: Vec<SpatialInertia> = self
-            .bodies
-            .iter()
-            .map(|b| b.inertia_in_world_frame())
-            .collect::<Vec<SpatialInertia>>();
-        // update inertias to be composite inertia at each joint
+        self.world_inertias.clear();
+        self.world_inertias
+            .extend(self.bodies.iter().map(WorldInertia::of));
+        // The inertia of everything past each joint
+        let mut composites = self.world_inertias.clone();
         for i in (0..self.bodies.len()).rev() {
             let parent = self.parents[i];
             if parent != i {
                 // not root body
-                let (left, right) = inertias.split_at_mut(i);
-                left[parent] += &right[0];
+                let inertia = composites[i];
+                composites[parent].add(&inertia);
             }
         }
 
-        // Compute the starting index of each joint dof
-        let dofs: Vec<usize> = self.joints.iter().map(|j| j.dof()).collect();
-        let mut indices = vec![];
-        let mut i = 0;
-        for dof in dofs.iter() {
-            indices.push(i);
-            i += dof;
+        let offsets = self.offsets();
+        let columns = |joint: usize| offsets[joint]..offsets[joint] + self.joints[joint].dof();
+        let subspaces = &self.motion_subspaces;
+        let dof = self.dof();
+        if self.mass_matrix.nrows() == dof {
+            self.mass_matrix.fill(0.);
+        } else {
+            self.mass_matrix = DMatrix::zeros(dof, dof);
         }
-
-        // Fill in the mass matrix
-        let mut mass_matrix: DMatrix<Float> = DMatrix::zeros(dof, dof);
+        let M = &mut self.mass_matrix;
         for i in 0..self.joints.len() {
-            let idof = dofs[i];
-            let Ici = &inertias[i];
-            let Si = &motion_subspaces[i];
-            let Fi = Momentum::mul(Ici, Si);
-            let Hii = Fi.transpose_mul(Si);
-            let iindex = indices[i];
-            mass_matrix
-                .view_mut((iindex, iindex), (idof, idof))
-                .copy_from(&Hii);
+            for a in columns(i) {
+                // The momentum of what is past joint i, moving at unit velocity a
+                let F = composites[i].mul(&subspaces[a]);
+                let along = |S: &SpatialVector| {
+                    F.angular.dot(&S.angular) + F.linear.dot(&S.linear)
+                };
+                for b in columns(i) {
+                    M[(a, b)] = along(&subspaces[b]);
+                }
+                let mut j = i;
+                while self.parents[j] != j {
+                    j = self.parents[j];
+                    for b in columns(j) {
+                        let coupling = along(&subspaces[b]);
+                        M[(a, b)] = coupling;
+                        M[(b, a)] = coupling;
+                    }
+                }
+            }
 
             // A drivetrain's reflected rotor inertia accelerates with its own
             // joint alone, so it couples to nothing else and only adds to that
             // joint's diagonal. Armature is single-dof, hence the lone entry.
-            // A fixed joint has no row at all, and `indices` puts every one of
-            // them that follows the last moving joint at `dof` -- one past the
-            // end of the matrix -- so it has to be skipped rather than added 0.
-            if idof > 0 {
-                mass_matrix[(iindex, iindex)] += self.joints[i].armature();
-            }
-
-            let mut j = i;
-            let mut parent = self.parents[j];
-            while parent != j {
-                j = parent;
-                let jdof = dofs[j];
-                let Sj = &motion_subspaces[j];
-                let Hij = Fi.transpose_mul(Sj);
-                let jindex = indices[j];
-                mass_matrix
-                    .view_mut((iindex, jindex), (idof, jdof))
-                    .copy_from(&Hij);
-                mass_matrix
-                    .view_mut((jindex, iindex), (jdof, idof))
-                    .copy_from(&Hij.transpose());
-
-                parent = self.parents[j];
+            // A fixed joint has no row at all.
+            if self.joints[i].dof() > 0 {
+                M[(offsets[i], offsets[i])] += self.joints[i].armature();
             }
         }
-
-        self.mass_matrix = mass_matrix;
     }
 
     /// Compute the body twists in world frame, at the given joint velocities
@@ -1024,27 +1005,51 @@ impl Articulated {
         self.update_body_states();
     }
 
-    /// Jacobian from each joint v to body spatial twist expressed in world frame
+    /// Work out what each joint's velocity does to the bodies past it, at the
+    /// pose they are in
     pub fn update_jacobians(&mut self) {
-        self.jacobians = izip!(self.joints.iter(), self.bodies.iter())
-            .map(|(j, b)| j.motion_subspace().as_s().transform(&b.pose).as_matrix())
-            .collect();
+        self.motion_subspaces.clear();
+        for (joint, body) in izip!(&self.joints, &self.bodies) {
+            let R = body.pose.rotation.to_rotation_matrix();
+            let p = body.pose.translation;
+            let mut add = |angular: Vector3<Float>, linear: Vector3<Float>| {
+                let angular = R * angular;
+                let linear = R * linear + p.cross(&angular);
+                self.motion_subspaces
+                    .push(SpatialVector::new(angular, linear));
+            };
+            match joint {
+                Joint::FixedJoint(_) => {}
+                Joint::RevoluteJoint(j) => add(*j.axis, Vector3::zeros()),
+                Joint::PrismaticJoint(j) => add(Vector3::zeros(), *j.axis),
+                Joint::FloatingJoint(_) => {
+                    for k in 0..3 {
+                        add(Vector3::ith(k, 1.), Vector3::zeros());
+                    }
+                    for k in 0..3 {
+                        add(Vector3::zeros(), Vector3::ith(k, 1.));
+                    }
+                }
+            }
+        }
     }
 
     /// Jacobian from total v to the total spatial twist of ith body, expressed in world frame
     pub fn total_jacobian_to_body(&self, i: usize) -> Matrix6xX<Float> {
-        let dof = self.dof();
         let offsets = self.offsets();
-        let jacobians = &self.jacobians;
-
-        let mut H = Matrix6xX::zeros(dof);
-        H.view_mut((0, offsets[i]), (6, self.joints[i].dof()))
-            .copy_from(&jacobians[i]);
+        let mut H = Matrix6xX::zeros(self.motion_subspaces.len());
+        let mut fill = |joint: usize| {
+            for k in offsets[joint]..offsets[joint] + self.joints[joint].dof() {
+                let S = &self.motion_subspaces[k];
+                H.fixed_view_mut::<3, 1>(0, k).copy_from(&S.angular);
+                H.fixed_view_mut::<3, 1>(3, k).copy_from(&S.linear);
+            }
+        };
+        fill(i);
         let mut parent = i;
         while self.parents[parent] != parent {
             parent = self.parents[parent];
-            H.view_mut((0, offsets[parent]), (6, self.joints[parent].dof()))
-                .copy_from(&jacobians[parent]);
+            fill(parent);
         }
         H
     }
