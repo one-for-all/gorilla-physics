@@ -84,44 +84,9 @@ impl<'a> OrientedBox<'a> {
         })
     }
 
-    /// The contact of a point inside the box -- or within `tol` of its surface
-    /// -- against it, pushed back out through the face it is nearest to, i.e.
-    /// the face it takes the least movement to leave through
-    ///
-    /// The normal points out of the box.
+    /// The contact of a point with the box -- see [`point_contact`]
     pub fn point_contact(&self, point: &Vector3<Float>, tol: Float) -> Option<Contact> {
-        // Transform point into the box's own frame
-        let local_point = self
-            .iso
-            .inverse_transform_point(&Point3::from(*point))
-            .coords;
-
-        // Early-out AABB check
-        for axis in 0..3 {
-            if local_point[axis].abs() > self.half[axis] + tol {
-                return None;
-            }
-        }
-
-        // The point is inside the box; find the face of least penetration
-        let mut min_depth = Float::MAX;
-        let mut local_normal = Vector3::zeros();
-        for axis in 0..3 {
-            let depth = self.half[axis] - local_point[axis].abs();
-            if depth < min_depth {
-                min_depth = depth;
-                let mut n = Vector3::zeros();
-                n[axis] = if local_point[axis] >= 0. { 1. } else { -1. };
-                local_normal = n;
-            }
-        }
-
-        let normal_world = self.iso.transform_vector(&local_normal);
-
-        Some(Contact::new(
-            *point,
-            UnitVector3::new_normalize(normal_world),
-        ))
+        point_contact(self.iso, &self.half, point, tol)
     }
 
     /// The face pointing the furthest along `direction`
@@ -168,6 +133,49 @@ impl<'a> OrientedBox<'a> {
 
         [center - offset, center + offset]
     }
+}
+
+/// The contact of a point inside a box, placed at `iso` and reaching `half` from
+/// its center along each of its own axes -- or within `tol` of its surface
+/// -- against it, pushed back out through the face it is nearest to, i.e.
+/// the face it takes the least movement to leave through
+///
+/// The normal points out of the box.
+pub fn point_contact(
+    iso: &Isometry3<Float>,
+    half: &Vector3<Float>,
+    point: &Vector3<Float>,
+    tol: Float,
+) -> Option<Contact> {
+    // Transform point into the box's own frame
+    let local_point = iso.inverse_transform_point(&Point3::from(*point)).coords;
+
+    // Early-out AABB check
+    for axis in 0..3 {
+        if local_point[axis].abs() > half[axis] + tol {
+            return None;
+        }
+    }
+
+    // The point is inside the box; find the face of least penetration
+    let mut min_depth = Float::MAX;
+    let mut local_normal = Vector3::zeros();
+    for axis in 0..3 {
+        let depth = half[axis] - local_point[axis].abs();
+        if depth < min_depth {
+            min_depth = depth;
+            let mut n = Vector3::zeros();
+            n[axis] = if local_point[axis] >= 0. { 1. } else { -1. };
+            local_normal = n;
+        }
+    }
+
+    let normal_world = iso.transform_vector(&local_normal);
+
+    Some(Contact::new(
+        *point,
+        UnitVector3::new_normalize(normal_world),
+    ))
 }
 
 /// A face of an [`OrientedBox`], as its center, its outward normal, and its two

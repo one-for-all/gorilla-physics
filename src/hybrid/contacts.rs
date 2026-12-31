@@ -4,7 +4,7 @@
 use std::{collections::HashMap, ops::Range};
 
 use itertools::izip;
-use na::{Isometry3, Matrix3, Matrix3xX, Matrix6xX, UnitVector3, Vector3};
+use na::{Isometry3, Matrix3, Matrix3xX, Matrix6xX, Point3, UnitVector3, Vector3};
 
 use super::{
     articulated::Articulated,
@@ -17,7 +17,7 @@ use super::{
     rigid::{rigid_cloth_ccd, rigid_deformable_cd, Rigid},
     static_body::StaticCuboid,
     velocity::{FreeVelocities, VelocityLayout},
-    visual::{sphere_collide, Visual},
+    visual::{sphere_collide, CuboidGeometry, Visual},
     Hybrid,
 };
 use crate::{
@@ -124,6 +124,36 @@ const MESH_CONTACT_FLOOR: Float = 4. * MESH_CONTACT_SLOP;
 /// speeds it is sized from are the ones before the contact solve, which can
 /// speed a body up; two steps' worth leaves room for that.
 const MESH_CONTACT_STEPS: Float = 2.;
+
+/// A sphere around everything a body collides with -- its centre and radius, see
+/// `Articulated::world_collision_sphere` -- if it has one to go by.
+struct Reach(Option<(Vector3<Float>, Float)>);
+
+impl Reach {
+    /// Whether the body could be in contact with a cuboid placed at `iso`.
+    ///
+    /// A furnished room is dozens of cuboids, and a robot in it is near one or
+    /// two of them. Only ever rules contacts out: the sphere is grown by twice
+    /// the contact tolerance, which is far more than rounding, so whatever a
+    /// collider would report is still looked for.
+    fn meets_cuboid(&self, iso: &Isometry3<Float>, geometry: &CuboidGeometry) -> bool {
+        let Some((center, radius)) = &self.0 else {
+            return true;
+        };
+        let reach = radius + 2. * CONTACT_TOLERANCE;
+        let half = geometry.half_extents();
+        // First by the sphere around the cuboid, which most are ruled out by:
+        // |d| > reach + |half|, without the root, as (a + b)^2 <= 2 (a^2 + b^2)
+        let apart = (center - iso.translation.vector).norm_squared();
+        if apart > 2. * (reach * reach + half.norm_squared()) {
+            return false;
+        }
+        // Then by how far the centre is from the cuboid itself
+        let local = iso.inverse_transform_point(&Point3::from(*center)).coords;
+        let outside = (local.abs() - half).sup(&Vector3::zeros());
+        outside.norm_squared() <= reach * reach
+    }
+}
 
 /// How a body is moving, as far as sizing a band against another body goes: its
 /// twist now and once this step's forces have acted, and a sphere around its
@@ -334,7 +364,11 @@ impl Hybrid {
                         let mut J = Matrix3xX::zeros(layout.total);
                         J.fixed_view_mut::<3, 3>(0, columns.start + i_node * 3)
                             .copy_from(&contact_frame_multiplier(&halfspace.normal));
-                        rows.push(ContactRow { J, mu: self.friction_mu, gap: 0. });
+                        rows.push(ContactRow {
+                            J,
+                            mu: self.friction_mu,
+                            gap: 0.,
+                        });
                     }
                 }
             }
@@ -363,7 +397,11 @@ impl Hybrid {
                         J.columns_range_mut(columns.clone())
                             .copy_from(&point_jacobian(&C, &contact.point, &H));
                         let mu = mu.unwrap_or(self.friction_mu);
-                        rows.push(ContactRow { J, mu, gap: contact.gap });
+                        rows.push(ContactRow {
+                            J,
+                            mu,
+                            gap: contact.gap,
+                        });
                     }
                 }
             }
@@ -387,7 +425,11 @@ impl Hybrid {
         let body_boxes: Vec<Vec<Option<Aabb>>> = self
             .articulated
             .iter()
-            .map(|a| (0..a.bodies.len()).map(|b| a.world_collision_box(b)).collect())
+            .map(|a| {
+                (0..a.bodies.len())
+                    .map(|b| a.world_collision_box(b))
+                    .collect()
+            })
             .collect();
         // And how it is moving, now or once this step's forces have acted, for
         // how wide a band to search its meshes across against another's
@@ -432,7 +474,11 @@ impl Hybrid {
                                 .copy_from(&point_jacobian(&C, &contact.point, &H));
                             J.columns_range_mut(layout.articulated[b].clone())
                                 .copy_from(&point_jacobian(&-C, &contact.point, &H2));
-                            rows.push(ContactRow { J, mu: *mu, gap: contact.gap });
+                            rows.push(ContactRow {
+                                J,
+                                mu: *mu,
+                                gap: contact.gap,
+                            });
                         }
                     }
                 }
@@ -469,47 +515,78 @@ impl Hybrid {
                     let mut J = Matrix3xX::zeros(layout.total);
                     J.columns_range_mut(layout.articulated[a].clone())
                         .copy_from(&point_jacobian(&C, &contact.point, &H));
-                    rows.push(ContactRow { J, mu: *mu, gap: contact.gap });
+                    rows.push(ContactRow {
+                        J,
+                        mu: *mu,
+                        gap: contact.gap,
+                    });
                 }
             }
         }
     }
 
     fn static_articulated_contacts(&self, layout: &VelocityLayout, rows: &mut Vec<ContactRow>) {
+        if self.static_bodies.is_empty() && self.static_cuboids.is_empty() {
+            return;
+        }
+        let reaches: Vec<Vec<Reach>> = self
+            .articulated
+            .iter()
+            .map(|a| {
+                (0..a.bodies.len())
+                    .map(|b| Reach(a.world_collision_sphere(b)))
+                    .collect()
+            })
+            .collect();
+
         for static_body in self.static_bodies.iter() {
             let mesh = &static_body.mesh;
-            self.contacts_with_static(layout, rows, |collider, iso, position| match collider {
-                Visual::Sphere(sphere) => mesh_sphere_collide(mesh, position, sphere.r),
-                Visual::Point(_point) => mesh_point_collide(mesh, position),
-                Visual::Cuboid(cuboid) => mesh_cuboid_collide(mesh, iso, cuboid),
-                // Not implemented yet
-                Visual::RigidMesh(_) => vec![],
+            let near = |_: &Reach| true;
+            self.contacts_with_static(layout, rows, &reaches, near, |collider, iso, position| {
+                match collider {
+                    Visual::Sphere(sphere) => mesh_sphere_collide(mesh, position, sphere.r),
+                    Visual::Point(_point) => mesh_point_collide(mesh, position),
+                    Visual::Cuboid(cuboid) => mesh_cuboid_collide(mesh, iso, cuboid),
+                    // Not implemented yet
+                    Visual::RigidMesh(_) => vec![],
+                }
             });
         }
 
         for StaticCuboid { geom, iso } in self.static_cuboids.iter() {
-            self.contacts_with_static(layout, rows, |collider, _iso, position| match collider {
-                Visual::Sphere(sphere) => sphere_cuboid_collide(position, sphere, iso, geom)
-                    .into_iter()
-                    .map(Contact::flipped)
-                    .collect(),
-                Visual::Point(_point) => cuboid_point_collide(iso, geom, position),
-                // Not implemented yet
-                Visual::Cuboid(_) | Visual::RigidMesh(_) => vec![],
+            let near = |reach: &Reach| reach.meets_cuboid(iso, geom);
+            self.contacts_with_static(layout, rows, &reaches, near, |collider, _iso, position| {
+                match collider {
+                    Visual::Sphere(sphere) => sphere_cuboid_collide(position, sphere, iso, geom)
+                        .into_iter()
+                        .map(Contact::flipped)
+                        .collect(),
+                    Visual::Point(_point) => cuboid_point_collide(iso, geom, position),
+                    // Not implemented yet
+                    Visual::Cuboid(_) | Visual::RigidMesh(_) => vec![],
+                }
             });
         }
     }
 
     /// The contacts `collide` finds between one thing that never moves and
-    /// each body, their normals running from the thing to the body.
+    /// each body `near` does not rule out, their normals running from the thing
+    /// to the body.
     fn contacts_with_static(
         &self,
         layout: &VelocityLayout,
         rows: &mut Vec<ContactRow>,
+        reaches: &[Vec<Reach>],
+        near: impl Fn(&Reach) -> bool,
         collide: impl Fn(&Visual, &Isometry3<Float>, &Vector3<Float>) -> Vec<Contact>,
     ) {
-        for (articulated, columns) in izip!(&self.articulated, &layout.articulated) {
+        for (articulated, columns, reaches) in
+            izip!(&self.articulated, &layout.articulated, reaches)
+        {
             for (body, rigid) in articulated.bodies.iter().enumerate() {
+                if !near(&reaches[body]) {
+                    continue;
+                }
                 let contacts = collider_contacts(rigid, &collide);
                 if contacts.is_empty() {
                     continue;
@@ -520,7 +597,11 @@ impl Hybrid {
                     let mut J = Matrix3xX::zeros(layout.total);
                     J.columns_range_mut(columns.clone())
                         .copy_from(&point_jacobian(&C, &contact.point, &H));
-                    rows.push(ContactRow { J, mu: self.friction_mu, gap: contact.gap });
+                    rows.push(ContactRow {
+                        J,
+                        mu: self.friction_mu,
+                        gap: contact.gap,
+                    });
                 }
             }
         }
@@ -580,7 +661,11 @@ impl Hybrid {
                         let H = articulated.total_jacobian_to_body(body);
                         J.columns_range_mut(columns.clone())
                             .copy_from(&point_jacobian(&C, &point, &H));
-                        rows.push(ContactRow { J, mu: self.friction_mu, gap: 0. });
+                        rows.push(ContactRow {
+                            J,
+                            mu: self.friction_mu,
+                            gap: 0.,
+                        });
                     }
                 }
             }
@@ -597,8 +682,7 @@ impl Hybrid {
         for (i1, d1) in self.deformables.iter().enumerate() {
             for (i2, d2) in self.deformables.iter().enumerate().skip(i1 + 1) {
                 let (v1, v2) = (&free.deformables[i1], &free.deformables[i2]);
-                let (start1, start2) =
-                    (layout.deformables[i1].start, layout.deformables[i2].start);
+                let (start1, start2) = (layout.deformables[i1].start, layout.deformables[i2].start);
                 for (_cp, n, n1_ws, n2_ws) in deformable_deformable_ccd(d1, d2, v1, v2, dt).iter() {
                     let C = contact_frame_multiplier(n);
                     let mut J = Matrix3xX::zeros(layout.total);
@@ -610,7 +694,11 @@ impl Hybrid {
                         J.fixed_view_mut::<3, 3>(0, start2 + i_node * 3)
                             .copy_from(&(*weight * C));
                     }
-                    rows.push(ContactRow { J, mu: self.friction_mu, gap: 0. });
+                    rows.push(ContactRow {
+                        J,
+                        mu: self.friction_mu,
+                        gap: 0.,
+                    });
                 }
             }
         }

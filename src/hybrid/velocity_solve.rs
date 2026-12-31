@@ -178,9 +178,13 @@ impl VelocitySolve<'_> {
         profile: &mut StepProfile,
     ) -> (DVector<Float>, Vec<Float>) {
         if self.dense {
-            if let Some(solution) =
-                self.solve_dense(contact_rows, contact_offsets, &contact_cones, slips, profile)
-            {
+            if let Some(solution) = self.solve_dense(
+                contact_rows,
+                contact_offsets,
+                &contact_cones,
+                slips,
+                profile,
+            ) {
                 return solution;
             }
         }
@@ -520,7 +524,10 @@ impl VelocitySolve<'_> {
     ) -> DVector<Float> {
         let rows: Vec<Matrix1xX<Float>> =
             contacts.iter().map(|contact| -contact.J.row(0)).collect();
-        let offsets: Vec<Float> = contacts.iter().map(|contact| contact.gap / self.dt).collect();
+        let offsets: Vec<Float> = contacts
+            .iter()
+            .map(|contact| contact.gap / self.dt)
+            .collect();
         // The contacts worth solving with: see `solve_screened`
         let mut held: Vec<bool> = izip!(rows.iter(), offsets.iter())
             .map(|(row, offset)| *offset <= 0. || (row * self.v_free)[0] > SCREEN * offset)
@@ -528,8 +535,7 @@ impl VelocitySolve<'_> {
 
         // Pass 1: no penetration and nothing else, for the normal
         // impulse each contact carries when friction has no say
-        let (v, lambda_n) =
-            self.solve_screened(&rows, &offsets, &mut held, &[], profile);
+        let (v, lambda_n) = self.solve_screened(&rows, &offsets, &mut held, &[], profile);
 
         // Pass 2: the same, with each contact charged for slipping
         // at the most friction that impulse allows.

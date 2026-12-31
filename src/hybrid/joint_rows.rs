@@ -70,7 +70,8 @@ impl JointRows {
             }
             let mut J = DMatrix::zeros(moving.len(), total);
             for (i, &row) in moving.iter().enumerate() {
-                J.view_mut((i, start), (1, H.ncols())).copy_from(&H.row(row));
+                J.view_mut((i, start), (1, H.ncols()))
+                    .copy_from(&H.row(row));
             }
             self.held.push(J);
         }

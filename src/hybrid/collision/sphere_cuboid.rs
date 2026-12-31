@@ -4,7 +4,10 @@ use na::{Isometry3, Point3, UnitVector3, Vector3};
 
 use crate::{
     hybrid::{
-        collision::{oriented_box::OrientedBox, shared::Contact},
+        collision::{
+            oriented_box::{point_contact, OrientedBox},
+            shared::Contact,
+        },
         visual::{CuboidGeometry, SphereGeometry},
     },
     types::Float,
@@ -99,8 +102,7 @@ pub fn cuboid_point_collide(
     cuboid_geometry: &CuboidGeometry,
     point: &Vector3<Float>,
 ) -> Vec<Contact> {
-    OrientedBox::new(cuboid_iso, cuboid_geometry)
-        .point_contact(point, 0.)
+    point_contact(cuboid_iso, &cuboid_geometry.half_extents(), point, 0.)
         .into_iter()
         .collect()
 }
